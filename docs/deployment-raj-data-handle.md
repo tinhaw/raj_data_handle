@@ -118,6 +118,11 @@ bash deploy/push-rajluck.sh \
 `node_modules`、缓存和本机构建产物；远端使用 `--skip-git` 发布。私有 env 仍按
 YAML + 本机私有输入单独渲染和上传，不进入源码压缩包。
 
+对于纯前端变更，可使用 `--upload-source --web-only --remote-deploy`。该模式只上传两个
+前端源码目录与发布脚本，保留生产运行时 `.env`，只构建并重建 `web`，不重启依赖服务。
+发布前保存 `raj-data-handle-web:rollback-<UTC 时间>` 镜像；健康检查失败时自动恢复旧镜像。
+上传前需核对源码快照，排除本次发布范围之外的业务改动。
+
 发布后在主机验证（只读）：
 
 ```bash
