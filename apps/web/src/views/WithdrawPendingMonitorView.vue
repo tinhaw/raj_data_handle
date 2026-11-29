@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Refresh, Setting } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, Refresh, Setting } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
@@ -30,6 +30,7 @@ const testingTelegram = ref(false)
 const monitor = ref<RemoteMarketMonitorOverview | null>(null)
 const destinations = ref<MonitorNotificationDestination[]>([])
 const settingsVisible = ref(false)
+const runtimeParametersExpanded = ref(true)
 const editingTarget = ref<RemoteMarketMonitorTarget | null>(null)
 const telegramTest = reactive({ destinationId: '', sourceId: '' })
 let refreshTimer: number | undefined
@@ -231,49 +232,66 @@ onBeforeUnmount(clearAutoRefresh)
     <section v-if="monitor" class="surface-card monitor-runtime-card">
       <div class="section-heading">
         <div><h2>监控运行与消息间隔</h2><p>页面刷新、远端查询和 Telegram 重复告警分别计时，互不替代。</p></div>
+        <el-button
+          link
+          type="primary"
+          :icon="runtimeParametersExpanded ? ArrowUp : ArrowDown"
+          :aria-expanded="runtimeParametersExpanded"
+          aria-controls="monitor-runtime-parameters"
+          @click="runtimeParametersExpanded = !runtimeParametersExpanded"
+        >
+          {{ runtimeParametersExpanded ? '收起参数' : '展开参数' }}
+        </el-button>
       </div>
-      <el-form label-position="top" class="monitor-form">
-        <div class="form-grid">
-          <el-form-item label="启用后台监控">
-            <el-switch v-model="monitor.settings.monitorEnabled" :disabled="!isAdmin" />
-            <span class="field-help">只运行下方已单独启用的盘口。</span>
-          </el-form-item>
-          <el-form-item label="通知投递模式">
-            <el-select v-model="monitor.settings.deliveryMode" :disabled="!isAdmin">
-              <el-option label="仅记录（不发送 Telegram）" value="record_only" />
-              <el-option label="Telegram 投递" value="telegram" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="页面数据显示刷新间隔（秒）">
-            <el-input-number v-model="monitor.settings.dashboardRefreshIntervalSeconds" :min="5" :max="300" :disabled="!isAdmin" />
-            <span class="field-help">只更新本页面，不查询远端、不发送消息。</span>
-          </el-form-item>
-          <el-form-item label="新盘口默认远端查询间隔（秒）">
-            <el-input-number v-model="monitor.settings.defaultCheckIntervalSeconds" :min="10" :max="3600" :disabled="!isAdmin" />
-            <span class="field-help">现有盘口可在各自“配置策略”中覆盖。</span>
-          </el-form-item>
-          <el-form-item label="超阈值重复告警间隔（分钟）">
-            <el-input-number v-model="monitor.settings.defaultReminderIntervalMinutes" :min="1" :max="1440" :disabled="!isAdmin" />
-            <span class="field-help">首次告警后仍未恢复时，按此间隔再次发送。</span>
-          </el-form-item>
-          <el-form-item label="数据源异常重复告警间隔（分钟）">
-            <el-input-number v-model="monitor.settings.sourceReminderIntervalMinutes" :min="1" :max="1440" :disabled="!isAdmin" />
-          </el-form-item>
-          <el-form-item label="远端请求超时（秒）">
-            <el-input-number v-model="monitor.settings.sourceRequestTimeoutSeconds" :min="5" :max="120" :disabled="!isAdmin" />
-          </el-form-item>
-          <el-form-item label="默认连续超阈值次数">
-            <el-input-number v-model="monitor.settings.defaultBreachConsecutiveChecks" :min="1" :max="20" :disabled="!isAdmin" />
-          </el-form-item>
-          <el-form-item label="默认连续恢复次数">
-            <el-input-number v-model="monitor.settings.defaultRecoveryConsecutiveChecks" :min="1" :max="20" :disabled="!isAdmin" />
-          </el-form-item>
-          <el-form-item label="数据源异常连续次数">
-            <el-input-number v-model="monitor.settings.sourceFailureConsecutiveChecks" :min="1" :max="20" :disabled="!isAdmin" />
-          </el-form-item>
-        </div>
-        <el-button v-if="isAdmin" type="primary" :loading="savingGlobal" @click="saveGlobalSettings">保存监控运行参数</el-button>
-      </el-form>
+      <el-collapse-transition>
+        <el-form
+          v-show="runtimeParametersExpanded"
+          id="monitor-runtime-parameters"
+          label-position="top"
+          class="monitor-form"
+        >
+          <div class="form-grid">
+            <el-form-item label="启用后台监控">
+              <el-switch v-model="monitor.settings.monitorEnabled" :disabled="!isAdmin" />
+              <span class="field-help">只运行下方已单独启用的盘口。</span>
+            </el-form-item>
+            <el-form-item label="通知投递模式">
+              <el-select v-model="monitor.settings.deliveryMode" :disabled="!isAdmin">
+                <el-option label="仅记录（不发送 Telegram）" value="record_only" />
+                <el-option label="Telegram 投递" value="telegram" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="页面数据显示刷新间隔（秒）">
+              <el-input-number v-model="monitor.settings.dashboardRefreshIntervalSeconds" :min="5" :max="300" :disabled="!isAdmin" />
+              <span class="field-help">只更新本页面，不查询远端、不发送消息。</span>
+            </el-form-item>
+            <el-form-item label="新盘口默认远端查询间隔（秒）">
+              <el-input-number v-model="monitor.settings.defaultCheckIntervalSeconds" :min="10" :max="3600" :disabled="!isAdmin" />
+              <span class="field-help">现有盘口可在各自“配置策略”中覆盖。</span>
+            </el-form-item>
+            <el-form-item label="超阈值重复告警间隔（分钟）">
+              <el-input-number v-model="monitor.settings.defaultReminderIntervalMinutes" :min="1" :max="1440" :disabled="!isAdmin" />
+              <span class="field-help">首次告警后仍未恢复时，按此间隔再次发送。</span>
+            </el-form-item>
+            <el-form-item label="数据源异常重复告警间隔（分钟）">
+              <el-input-number v-model="monitor.settings.sourceReminderIntervalMinutes" :min="1" :max="1440" :disabled="!isAdmin" />
+            </el-form-item>
+            <el-form-item label="远端请求超时（秒）">
+              <el-input-number v-model="monitor.settings.sourceRequestTimeoutSeconds" :min="5" :max="120" :disabled="!isAdmin" />
+            </el-form-item>
+            <el-form-item label="默认连续超阈值次数">
+              <el-input-number v-model="monitor.settings.defaultBreachConsecutiveChecks" :min="1" :max="20" :disabled="!isAdmin" />
+            </el-form-item>
+            <el-form-item label="默认连续恢复次数">
+              <el-input-number v-model="monitor.settings.defaultRecoveryConsecutiveChecks" :min="1" :max="20" :disabled="!isAdmin" />
+            </el-form-item>
+            <el-form-item label="数据源异常连续次数">
+              <el-input-number v-model="monitor.settings.sourceFailureConsecutiveChecks" :min="1" :max="20" :disabled="!isAdmin" />
+            </el-form-item>
+          </div>
+          <el-button v-if="isAdmin" type="primary" :loading="savingGlobal" @click="saveGlobalSettings">保存监控运行参数</el-button>
+        </el-form>
+      </el-collapse-transition>
 
       <div v-if="isAdmin" class="telegram-test-panel">
         <div><h3>发送 Telegram 测试消息</h3><p>选择一个通知目的地和盘口，消息中的盘口占位符会替换为所选盘口名称。</p></div>
