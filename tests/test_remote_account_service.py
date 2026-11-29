@@ -84,7 +84,15 @@ async def test_managed_remote_account_has_own_scope_full_capabilities_and_defaul
 
         assert account.account.credential_mode == "MANAGED"
         assert account.account.is_default is True
-        assert all(account.capabilities.values())
+        assert all(
+            enabled
+            for name, enabled in account.capabilities.items()
+            if name
+            not in {"ERP_REDEMPTION_CLAIM_READ", "ERP_REDEMPTION_UPDATE", "ERP_REDEMPTION_DELETE"}
+        )
+        assert account.capabilities["ERP_REDEMPTION_CLAIM_READ"] is False
+        assert account.capabilities["ERP_REDEMPTION_UPDATE"] is False
+        assert account.capabilities["ERP_REDEMPTION_DELETE"] is False
         with pytest.raises(SecurityValidationError):
             decrypt_credentials(
                 account.account.encrypted_credentials or "",
@@ -118,6 +126,25 @@ async def test_managed_remote_account_has_own_scope_full_capabilities_and_defaul
         )
         assert updated.capabilities["ANALYSIS_READ"] is True
         assert updated.capabilities["ERP_REDEMPTION_PUBLISH"] is True
+        assert updated.capabilities["ERP_REDEMPTION_CLAIM_READ"] is False
+        granted = await update_remote_account_capabilities(
+            session,
+            account_id=account.account.id,
+            request=RemoteAccountCapabilityUpdateRequest(
+                capabilities={"ERP_REDEMPTION_CLAIM_READ": True}
+            ),
+            actor_user_id=1,
+        )
+        assert granted.capabilities["ERP_REDEMPTION_CLAIM_READ"] is True
+        revoked = await update_remote_account_capabilities(
+            session,
+            account_id=account.account.id,
+            request=RemoteAccountCapabilityUpdateRequest(
+                capabilities={"ERP_REDEMPTION_CLAIM_READ": False}
+            ),
+            actor_user_id=1,
+        )
+        assert revoked.capabilities["ERP_REDEMPTION_CLAIM_READ"] is False
         assert await remote_account_has_capability(
             session,
             account_id=account.account.id,

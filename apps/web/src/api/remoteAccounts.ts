@@ -6,6 +6,7 @@ import type {
   RemoteTagSnapshot,
   RewardTierPreset,
   RewardTierPresetTier,
+  TotpCodeList,
 } from '../types'
 
 export async function fetchRemoteAccountCapabilities(): Promise<RemoteAccountCapabilityDefinition[]> {
@@ -14,6 +15,10 @@ export async function fetchRemoteAccountCapabilities(): Promise<RemoteAccountCap
 
 export async function fetchRemoteAccounts(): Promise<RemoteAccount[]> {
   return (await api.get<RemoteAccount[]>('/erp/remote-accounts')).data
+}
+
+export async function generateRemoteAccountTotpCodes(): Promise<TotpCodeList> {
+  return (await api.post<TotpCodeList>('/erp/remote-accounts/totp-codes/generate')).data
 }
 
 export async function operateAccountConnection(

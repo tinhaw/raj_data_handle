@@ -48,6 +48,7 @@ from packages.domain.schemas.remote_account import (
     RewardTierPresetResponse,
     RewardTierPresetWrite,
 )
+from packages.domain.schemas.totp_code import TotpCodeItemResponse, TotpCodeListResponse
 from packages.domain.services.auth_service import AuthContext
 from packages.domain.services.erp_access_service import (
     ERP_PERMISSION_REDEMPTION_GENERATE,
@@ -100,6 +101,7 @@ from packages.domain.services.remote_account_session_service import (
     RemoteSessionError,
     session_public_state,
 )
+from packages.domain.services.remote_account_totp_service import generate_remote_account_totp_codes
 from packages.domain.services.source_service import list_sources
 
 router = APIRouter(prefix="/erp/remote-accounts", tags=["erp-remote-accounts"])
@@ -446,6 +448,25 @@ async def get_remote_accounts(
     session: AsyncSession = Depends(get_db_session),
 ) -> list[RemoteAccountResponse]:
     return [_response(item) for item in await list_remote_accounts(session)]
+
+
+@router.post("/totp-codes/generate", response_model=TotpCodeListResponse)
+async def post_remote_account_totp_codes(
+    response: Response,
+    auth: AuthContext = Depends(require_erp_permission(ERP_PERMISSION_REMOTE_ACCOUNT_MANAGE)),
+    session: AsyncSession = Depends(get_db_session),
+) -> TotpCodeListResponse:
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    snapshot = await generate_remote_account_totp_codes(
+        session, actor_user_id=auth.user.id, settings=get_settings()
+    )
+    return TotpCodeListResponse(
+        generated_at=snapshot.generated_at,
+        expires_at=snapshot.expires_at,
+        period_seconds=snapshot.period_seconds,
+        items=[TotpCodeItemResponse.model_validate(item) for item in snapshot.items],
+    )
 
 
 @router.post("/{account_id}/connection", response_model=RemoteAccountResponse)

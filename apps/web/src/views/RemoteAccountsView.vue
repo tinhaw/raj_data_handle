@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowDown, ArrowUp, Plus, Refresh } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -26,6 +26,10 @@ import type {
   SourceConfig,
 } from '../types'
 import { hasErpPermission } from '../stores/auth'
+import RemoteAccountCard from '../components/RemoteAccountCard.vue'
+import { useRemoteAccountTotp } from '../composables/useRemoteAccountTotp'
+import { useRemoteAccountEnabled } from '../composables/useRemoteAccountEnabled'
+import { useRemoteAccountDefault } from '../composables/useRemoteAccountDefault'
 
 const router = useRouter()
 const route = useRoute()
@@ -33,13 +37,76 @@ const loading = ref(false)
 const saving = ref(false)
 const accounts = ref<RemoteAccount[]>([])
 const sources = ref<SourceConfig[]>([])
+const loadError = ref('')
+const expandedMarkets = reactive<Record<string, boolean>>({})
+const canManage = computed(() => hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE'))
+const { items: totpItems, remaining: totpRemaining, loading: totpLoading,
+  error: totpError, refresh: refreshTotp, codeForCopy } = useRemoteAccountTotp(canManage)
+const { enabledBusy, setAccountEnabled } = useRemoteAccountEnabled(
+  accounts, canManage, () => { void refreshTotp() },
+)
+const { defaultBusy, setDefaultAccount } = useRemoteAccountDefault(accounts, canManage)
+
+async function copyAccountValue(account: RemoteAccount, kind: 'username' | 'totp'): Promise<void> {
+  const value = kind === 'username' ? account.loginUsername : codeForCopy(account.id)
+  if (!value) {
+    ElMessage.warning(kind === 'totp' ? '验证码不可用或已过期，请等待刷新。' : '该账号尚未配置登录账号。')
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(value)
+    ElMessage.success(kind === 'totp' ? 'TOTP 验证码已复制。' : '远端账号已复制。')
+  } catch {
+    ElMessage.error('浏览器未允许复制，请手动选择并复制。')
+  }
+}
+
+interface AccountMarket {
+  sourceId: string
+  displayName: string
+  baseUrl: string | null
+  enabled: boolean
+  accounts: RemoteAccount[]
+}
+
+const markets = computed<AccountMarket[]>(() => {
+  const grouped = new Map<string, AccountMarket>()
+  for (const source of [...sources.value].sort((a, b) => a.displayOrder - b.displayOrder || a.sourceId.localeCompare(b.sourceId))) {
+    grouped.set(source.sourceId, {
+      sourceId: source.sourceId, displayName: source.displayName,
+      baseUrl: source.baseUrl, enabled: source.enabled, accounts: [],
+    })
+  }
+  for (const account of accounts.value) {
+    if (!grouped.has(account.sourceId)) {
+      grouped.set(account.sourceId, {
+        sourceId: account.sourceId, displayName: account.sourceDisplayName,
+        baseUrl: account.sourceBaseUrl, enabled: account.sourceEnabled, accounts: [],
+      })
+    }
+    grouped.get(account.sourceId)!.accounts.push(account)
+  }
+  for (const market of grouped.values()) {
+    market.accounts.sort((a, b) => Number(b.isDefault) - Number(a.isDefault)
+      || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+  }
+  return [...grouped.values()]
+})
+
+function expandAll(expanded: boolean): void {
+  for (const market of markets.value) expandedMarkets[market.sourceId] = expanded
+}
+
+function defaultAccountName(market: AccountMarket): string {
+  const account = market.accounts.find(item => item.isDefault)
+  return account ? account.loginUsername || account.displayName : '未设置'
+}
 const accountDialogVisible = ref(false)
 const presetDialogVisible = ref(false)
 const editingAccount = ref<RemoteAccount | null>(null)
 const connectionBusy = reactive<Record<string, string>>({})
 const claimReadBusy = reactive<Record<string, boolean>>({})
 const redemptionDeleteBusy = reactive<Record<string, boolean>>({})
-const canManage = computed(() => hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE'))
 const policyAccount = ref<RemoteAccount | null>(null)
 const policyVisible = ref(false)
 const policySaving = ref(false)
@@ -68,6 +135,7 @@ const isLegacyAccount = computed(
 
 async function load(): Promise<void> {
   loading.value = true
+  loadError.value = ''
   try {
     const canManage = hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE')
     const [nextSources, nextAccounts] = await Promise.all([
@@ -76,8 +144,13 @@ async function load(): Promise<void> {
     ])
     sources.value = nextSources
     accounts.value = nextAccounts
+    void refreshTotp()
+    markets.value.forEach((market, index) => {
+      if (!(market.sourceId in expandedMarkets)) expandedMarkets[market.sourceId] = index === 0
+    })
   } catch (error) {
-    ElMessage.error(apiErrorMessage(error, '远端账号加载失败。'))
+    loadError.value = apiErrorMessage(error, '远端账号加载失败。')
+    ElMessage.error(loadError.value)
   } finally {
     loading.value = false
   }
@@ -128,10 +201,6 @@ function resetAccountForm(): void {
   accountForm.isDefault = false
 }
 
-function displayTime(value: string | null): string {
-  return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
-}
-
 function coolingDown(account: RemoteAccount): boolean {
   return Boolean(account.loginRetryAfter && new Date(account.loginRetryAfter).getTime() > clockNow.value)
 }
@@ -143,11 +212,6 @@ function sessionLabel(account: RemoteAccount): string {
       && new Date(account.sessionExpiresAt).getTime() > clockNow.value) return '会话可用'
   if (account.sessionLastError) return '连接异常'
   return account.lastLoggedInAt ? '会话已过期' : '尚未连接'
-}
-
-function reloginIntervalLabel(intervalHours: number | null): string {
-  if (intervalHours === null) return '关闭'
-  return `每 ${Number(intervalHours.toFixed(2))} 小时`
 }
 
 async function runConnection(account: RemoteAccount, operation: 'CHECK' | 'RELOGIN'): Promise<void> {
@@ -203,14 +267,14 @@ async function saveSessionPolicy(): Promise<void> {
   } finally { policySaving.value = false }
 }
 
-function openCreateAccount(): void {
+function openCreateAccount(sourceId?: string): void {
   if (!sources.value.length) {
     ElMessage.warning('请先创建盘口，再为盘口配置远端账号。')
     void router.push('/settings/sources')
     return
   }
   resetAccountForm()
-  const requestedSourceId = String(route.query.sourceId || '')
+  const requestedSourceId = sourceId || String(route.query.sourceId || '')
   accountForm.sourceId = sources.value.some((source) => source.sourceId === requestedSourceId)
     ? requestedSourceId
     : sources.value[0]?.sourceId || ''
@@ -299,7 +363,7 @@ async function saveAccount(): Promise<void> {
           totpSecret: accountForm.totpSecret.trim(),
         },
       })
-      ElMessage.success('远端账号已创建，并已获得该盘口的全部功能。需要时请在盘口配置中启用盘口。')
+      ElMessage.success('远端账号已创建。领取统计读取需单独授权；需要时请在盘口配置中启用盘口。')
     }
     accountDialogVisible.value = false
     await load()
@@ -399,131 +463,86 @@ onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
 </script>
 
 <template>
-  <div class="page-stack">
+  <div class="page-stack remote-accounts-page">
     <header class="page-header">
       <div>
         <span class="page-eyebrow">Unified remote accounts</span>
-        <h1>远端账号</h1>
-        <p>账号创建时选择所属盘口；启用后可处理该盘口的数据分析、ERP 和其他远端功能。</p>
+        <h1>盘口与远端账号</h1>
+        <p>按盘口管理默认与备用账号，分别查看登录会话和领取记录读取授权。</p>
       </div>
       <div class="header-actions">
         <el-button :icon="Refresh" :loading="loading" @click="load">刷新</el-button>
         <el-button v-if="hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE')" @click="router.push('/settings/sources')">管理盘口</el-button>
-        <el-button v-if="hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE')" type="primary" :icon="Plus" @click="openCreateAccount">新建账号</el-button>
+        <el-button v-if="hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE')" type="primary" :icon="Plus" @click="openCreateAccount()">新建账号</el-button>
       </div>
     </header>
 
     <el-alert
       title="配置顺序：先配置盘口，再创建账号"
-      description="每个盘口可配置多个账号；自动同步和后台任务使用唯一的默认账号，其他启用账号可作为备用或由业务任务明确选择。账号启用后可使用基础远端功能；领取统计读取与兑换码永久删除需分别授权，每次删除仍需预检并确认。"
+      description="每个盘口使用独立账号。领取同步优先使用任务绑定账号，读取失败时可切换同盘口已授权的备用账号；领取统计读取需单独授权，会话可用不代表远端权限已通过校验。"
       type="info"
       show-icon
       :closable="false"
     />
 
-    <section class="surface-card table-card">
-      <el-table v-loading="loading" :data="accounts" row-key="id">
-        <el-table-column label="盘口" min-width="160">
-          <template #default="{ row }">
-            <strong>{{ row.sourceDisplayName }}</strong>
-            <small class="table-subtext">{{ row.sourceId }}</small>
-          </template>
-        </el-table-column>
-        <el-table-column label="远端账号" min-width="170">
-          <template #default="{ row }">
-            <strong>{{ row.loginUsername || row.displayName }}</strong>
-            <small class="table-subtext">{{ row.displayName }}</small>
-            <el-tag v-if="row.credentialMode === 'LEGACY_SOURCE'" type="info" size="small">
-              待重新配置
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="用途" width="130" align="center">
-          <template #default="{ row }">
-            <el-tag v-if="row.isDefault" type="primary">默认账号</el-tag>
-            <span v-else class="muted">备用 / 指定</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="凭据" width="115" align="center">
-          <template #default="{ row }">
-            <el-tag :type="row.credentialConfigured ? 'success' : 'info'">
-              {{ row.credentialConfigured ? '已配置' : '未配置' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="功能" width="120" align="center">
-          <template #default="{ row }">
-            <el-tag :type="row.credentialConfigured ? 'success' : 'info'" effect="plain">
-              {{ row.credentialConfigured ? '基础功能' : '配置后启用' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="领取统计读取" width="130" align="center">
-          <template #default="{ row }">
-            <el-switch :model-value="Boolean(row.capabilities.ERP_REDEMPTION_CLAIM_READ)" :loading="claimReadBusy[row.id]" :disabled="!hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE')" :aria-label="`${row.displayName}的领取统计读取授权`" @change="setClaimRead(row, Boolean($event))" />
-          </template>
-        </el-table-column>
-        <el-table-column label="兑换码永久删除" width="155" align="center">
-          <template #default="{ row }">
-            <el-switch :model-value="Boolean(row.capabilities.ERP_REDEMPTION_DELETE)" :loading="redemptionDeleteBusy[row.id]" :disabled="!canManage || redemptionDeleteBusy[row.id]" :aria-label="`${row.sourceDisplayName} · ${row.loginUsername || row.displayName}的兑换码永久删除授权`" @change="setRedemptionDelete(row, Boolean($event))" />
-            <small class="table-subtext">{{ row.capabilities.ERP_REDEMPTION_DELETE ? '已授权，每次删除仍需确认' : '未授权' }}</small>
-          </template>
-        </el-table-column>
-        <el-table-column label="启用状态" width="115" align="center">
-          <template #default="{ row }">
-            <el-tag :type="row.enabled && row.sourceEnabled ? 'success' : 'info'">
-              {{ row.enabled && row.sourceEnabled ? '已启用' : '已停用' }}
-            </el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="连接 / 登录会话" min-width="250">
-          <template #default="{ row }">
-            <el-tag :type="sessionLabel(row) === '会话可用' ? 'success' : 'info'">{{ sessionLabel(row) }}</el-tag>
-            <small class="table-subtext">最近登录：{{ displayTime(row.lastLoggedInAt) }}</small>
-            <small class="table-subtext">{{ row.sessionExpiryEstimated ? '缓存有效至（估计）' : '会话有效至' }}：{{ displayTime(row.sessionExpiresAt) }}</small>
-            <small class="table-subtext">最近检测：{{ displayTime(row.lastTestedAt) }}{{ row.lastTestStatus ? (row.lastTestStatus === 'SUCCESS' ? ' · 正常' : ' · 失败') : '' }}</small>
-            <small v-if="row.sessionLastError" class="connection-error">{{ row.sessionLastError }}</small>
-            <small v-if="coolingDown(row)" class="table-subtext">可重试时间：{{ displayTime(row.loginRetryAfter) }}</small>
-          </template>
-        </el-table-column>
-        <el-table-column label="自动登录策略" min-width="200">
-          <template #default="{ row }">
-            <div>过期重登：{{ row.autoRelogin ? '开启（按需）' : '关闭' }}</div>
-            <small class="table-subtext">定时重登：{{ reloginIntervalLabel(row.reloginIntervalHours) }}</small>
-            <small v-if="row.nextReloginAt" class="table-subtext">下次计划：{{ displayTime(row.nextReloginAt) }}</small>
-          </template>
-        </el-table-column>
-        <el-table-column v-if="hasErpPermission('ERP_REMOTE_ACCOUNT_MANAGE')" label="操作" width="320" fixed="right">
-          <template #default="{ row }">
-            <div class="account-actions">
-              <el-button text type="primary" :loading="connectionBusy[row.id] === 'CHECK'"
-                :disabled="Boolean(connectionBusy[row.id]) || coolingDown(row) || !row.enabled || !row.sourceEnabled || !row.credentialConfigured"
-                @click="runConnection(row, 'CHECK')">检测连接</el-button>
-              <el-button text type="primary" :loading="connectionBusy[row.id] === 'RELOGIN'"
-                :disabled="Boolean(connectionBusy[row.id]) || coolingDown(row) || !row.enabled || !row.sourceEnabled || !row.credentialConfigured"
-                @click="runConnection(row, 'RELOGIN')">重新登录</el-button>
-              <el-button text type="primary" @click="openSessionPolicy(row)">登录设置</el-button>
-              <el-button text type="primary" :icon="Edit" @click="openEditAccount(row)">
-                配置账号
-              </el-button>
-              <el-button text type="primary" @click="openPreset(row)">标签/档位</el-button>
-              <el-button
-                v-if="row.credentialMode === 'LEGACY_SOURCE'"
-                text
-                type="danger"
-                :icon="Delete"
-                :loading="saving"
-                @click="removeLegacyAccount(row)"
-              >
-                删除历史账号
-              </el-button>
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
+    <el-alert v-if="loadError" :title="loadError" type="error" show-icon :closable="false" />
+
+    <section v-loading="loading && markets.length > 0" class="market-directory" aria-label="盘口与归属账号" :aria-busy="loading">
+      <div v-if="markets.length" class="directory-toolbar">
+        <span>{{ markets.length }} 个盘口 · {{ accounts.length }} 个账号</span>
+        <div class="directory-actions"><el-button text @click="expandAll(true)">展开全部</el-button><el-button text @click="expandAll(false)">收起全部</el-button></div>
+      </div>
+      <el-skeleton v-if="loading && !markets.length" :rows="6" animated class="surface-card directory-loading" />
+      <el-empty v-else-if="!markets.length && !loadError" :description="canManage ? '尚未配置盘口，请先创建盘口再添加账号' : '暂无可查看的远端账号'" />
+      <article v-for="market in markets" :key="market.sourceId" class="surface-card market-card" :aria-labelledby="`market-title-${market.sourceId}`">
+        <header class="market-heading">
+          <div class="market-identity">
+            <span class="market-eyebrow">盘口 · {{ market.sourceId }}</span>
+            <div class="market-title"><h2 :id="`market-title-${market.sourceId}`">{{ market.displayName }}</h2><el-tag :type="market.enabled ? 'success' : 'info'" effect="plain">{{ market.enabled ? '盘口已启用' : '盘口已停用' }}</el-tag></div>
+          </div>
+          <el-button v-if="canManage" :icon="Plus" @click="openCreateAccount(market.sourceId)">添加账号</el-button>
+        </header>
+        <div class="market-metadata">
+          <div class="market-address"><span class="metadata-label">后台地址</span><span class="address-value" :title="market.baseUrl || undefined">{{ market.baseUrl || '尚未配置后台地址' }}</span></div>
+          <div class="market-default"><span class="metadata-label">默认账号</span><strong>{{ defaultAccountName(market) }}</strong></div>
+        </div>
+        <div class="market-accounts-heading">
+          <div><h3>归属账号</h3><span>{{ market.accounts.length }} 个账号 · {{ market.accounts.filter(account => account.enabled).length }} 个启用</span></div>
+          <el-button
+            :icon="expandedMarkets[market.sourceId] ? ArrowUp : ArrowDown"
+            :aria-expanded="Boolean(expandedMarkets[market.sourceId])"
+            :aria-controls="`market-accounts-${market.sourceId}`"
+            :aria-label="`${expandedMarkets[market.sourceId] ? '收起' : '展开'} ${market.displayName} 的账号`"
+            @click="expandedMarkets[market.sourceId] = !expandedMarkets[market.sourceId]"
+          >{{ expandedMarkets[market.sourceId] ? '收起账号' : `展开账号（${market.accounts.length}）` }}</el-button>
+        </div>
+        <div v-show="expandedMarkets[market.sourceId]" :id="`market-accounts-${market.sourceId}`" class="market-accounts">
+          <el-empty v-if="!market.accounts.length" description="该盘口尚未添加账号" :image-size="64"><el-button v-if="canManage" type="primary" :icon="Plus" @click="openCreateAccount(market.sourceId)">添加首个账号</el-button></el-empty>
+          <RemoteAccountCard
+            v-for="account in market.accounts" :key="account.id"
+            :account="account" :can-manage="canManage" :session-state="sessionLabel(account)"
+            :cooling-down="coolingDown(account)" :busy-operation="connectionBusy[account.id]"
+            :read-busy="claimReadBusy[account.id]" :saving="saving"
+            :delete-busy="redemptionDeleteBusy[account.id]"
+            :enabled-busy="enabledBusy[account.id]"
+            :default-busy="defaultBusy[account.sourceId]"
+            :totp-item="totpItems[account.id]" :totp-remaining="totpRemaining"
+            :totp-loading="totpLoading" :totp-error="totpError"
+            @check="runConnection(account, 'CHECK')" @relogin="runConnection(account, 'RELOGIN')"
+            @edit="openEditAccount(account)" @policy="openSessionPolicy(account)"
+            @preset="openPreset(account)" @remove="removeLegacyAccount(account)"
+            @claim-read="setClaimRead(account, $event)"
+            @redemption-delete="setRedemptionDelete(account, $event)"
+            @copy-username="copyAccountValue(account, 'username')"
+            @copy-totp="copyAccountValue(account, 'totp')"
+            @enabled="setAccountEnabled(account, $event)"
+            @default-account="setDefaultAccount(account, $event)"
+          />
+        </div>
+      </article>
     </section>
 
-    <el-dialog v-model="policyVisible" title="自动登录设置" width="580px">
+    <el-dialog v-model="policyVisible" title="自动登录设置" width="min(580px, calc(100vw - 32px))">
       <p v-if="policyAccount">{{ policyAccount.sourceDisplayName }} · {{ policyAccount.loginUsername }}</p>
       <el-form label-position="top" class="session-policy-form">
         <el-form-item label="会话过期后自动重新登录">
@@ -551,7 +570,7 @@ onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
     <el-dialog
       v-model="accountDialogVisible"
       :title="editingAccount ? '编辑远端账号' : '新建远端账号'"
-      width="620px"
+      width="min(620px, calc(100vw - 32px))"
     >
       <el-form label-position="top">
         <el-alert
@@ -621,7 +640,7 @@ onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
               v-model="accountForm.isDefault"
               :disabled="Boolean(editingAccount?.isDefault)"
             />
-            <span class="field-help">自动同步和后台任务使用默认账号。</span>
+            <span class="field-help">默认账号作为后台任务的优先账号；领取同步失败时可尝试同盘口已授权的备用账号。</span>
           </el-form-item>
         </div>
       </el-form>
@@ -631,7 +650,7 @@ onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
       </template>
     </el-dialog>
 
-    <el-dialog v-model="presetDialogVisible" title="标签快照与兑换档位" width="920px">
+    <el-dialog v-model="presetDialogVisible" title="标签快照与兑换档位" width="min(920px, calc(100vw - 32px))">
       <el-alert
         title="当前仅保存本地配置"
         description="这里用于迁移或人工维护标签目录与档位预设；不会连接盘口或同步标签。获得单独授权后，远端同步可替换本地快照。"
@@ -662,26 +681,39 @@ onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
 </template>
 
 <style scoped>
-.field-help,
-.table-subtext {
-  display: block;
-  margin-top: 4px;
-  color: var(--ink-muted);
-  font-size: 12px;
-}
-
-.account-actions {
-  display: grid;
-  grid-template-columns: repeat(3, max-content);
-  gap: 4px;
-  align-items: center;
-  white-space: nowrap;
-}
-.account-actions :deep(.el-button) { margin-left: 0; }
+.remote-accounts-page { min-width: 0; }
+.remote-accounts-page .header-actions { flex-wrap: wrap; }
+.market-directory { display: grid; gap: 16px; min-width: 0; }
+.directory-toolbar, .market-heading, .market-accounts-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.directory-toolbar { color: var(--ink-muted); font-size: 13px; flex-wrap: wrap; }
+.directory-actions { display: flex; gap: 4px; }
+.directory-actions .el-button { margin-left: 0; }
+.directory-loading { padding: 24px; }
+.market-card { min-width: 0; padding: 20px; box-shadow: none; }
+.market-heading { flex-wrap: wrap; }
+.market-identity { min-width: 0; }
+.market-eyebrow { color: var(--ink-muted); font-size: 11px; font-weight: 600; letter-spacing: .06em; overflow-wrap: anywhere; }
+.market-title { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 4px; }
+.market-title h2 { color: var(--ink-strong); margin: 0; font-size: 22px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
+.market-metadata { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, .3fr); gap: 16px; margin: 16px 0 20px; }
+.market-address, .market-default { display: grid; gap: 4px; min-width: 0; font-size: 13px; }
+.metadata-label { font-size: 12px; color: var(--ink-muted); }
+.address-value { color: var(--ink); overflow-wrap: anywhere; line-height: 1.6; }
+.market-default strong { color: var(--ink-strong); font-weight: 500; overflow-wrap: anywhere; }
+.market-accounts-heading { border-top: 1px solid var(--border); padding-top: 16px; flex-wrap: wrap; }
+.market-accounts-heading h3 { color: var(--ink-strong); font-size: 14px; margin: 0 0 4px; }
+.market-accounts-heading span { color: var(--ink-muted); font-size: 12px; }
+.market-accounts { display: grid; gap: 12px; margin-top: 16px; }
+.field-help { display: block; margin-top: 4px; color: var(--ink-muted); font-size: 12px; }
 .session-policy-form .field-help { width: 100%; line-height: 1.6; }
-.connection-error { display: block; color: var(--el-color-danger); margin-top: 4px; }
-
 .preset-heading { display: flex; align-items: center; justify-content: space-between; margin: 18px 0 10px; }
 .tag-editor { display: grid; gap: 8px; }
 .tag-editor__row { display: grid; grid-template-columns: 160px 1fr 60px; gap: 10px; align-items: center; }
+@media (max-width: 640px) {
+  .market-card { padding: 16px; }
+  .market-metadata { grid-template-columns: minmax(0, 1fr); }
+  .market-title h2 { font-size: 20px; }
+  .remote-accounts-page :deep(.el-dialog__body) { overflow-x: auto; }
+  .tag-editor__row { grid-template-columns: 100px minmax(100px, 1fr) 48px; }
+}
 </style>
