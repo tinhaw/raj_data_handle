@@ -184,6 +184,11 @@ public class RedemptionController {
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionTaskDeletionService.View taskDeletionPreview(@PathVariable Long taskId, @Valid @RequestBody(required=false) RedemptionTaskDeletionService.Preview request) { return taskDeletions.preview(taskId,request); }
 
+    @PostMapping("/tasks/{taskId}/deletion/{jobId}/shared-preview")
+    @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
+    public RedemptionTaskDeletionService.View taskSharedDeletionPreview(@PathVariable Long taskId,@PathVariable Long jobId,
+            @Valid @RequestBody RedemptionTaskDeletionService.SharedPreview request) { return taskDeletions.previewShared(taskId,jobId,request); }
+
     @GetMapping("/tasks/{taskId}/deletion/{jobId}")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionTaskDeletionService.View taskDeletionGet(@PathVariable Long taskId,@PathVariable Long jobId) { return taskDeletions.get(taskId,jobId); }

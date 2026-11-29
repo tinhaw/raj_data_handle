@@ -112,6 +112,7 @@ const detailDate = ref('')
 const detailStatus = ref('')
 const detailPane = ref('configurations')
 const selectedDeletionIds = ref<Array<string | number>>([])
+const selectedDeletionReconcileIds = ref<Array<string | number>>([])
 const deletionPanelKey = ref(0)
 const advancedOptionsOpen = ref<string[]>([])
 const publishOptionsOpen = ref<string[]>([])
@@ -677,6 +678,7 @@ function updateSelectedFailedIssues(selection: RedemptionCodeIssue[]) {
 function clearFailedIssueSelection() {
   selectedFailedIssueIds.value = []
   selectedDeletionIds.value = []
+  selectedDeletionReconcileIds.value = []
   failedIssueTable.value?.clearSelection()
 }
 function groupRemark(row: CodeGroupRow) {
@@ -1907,14 +1909,16 @@ const filteredDetailIssues = computed(() => (selectedGroup.value?.detail.issues 
 }))
 const detailStatusOptions = computed(() => [...new Set((selectedGroup.value?.detail.issues || []).map(issue => issueStatus(issue).text))])
 function selectableDetailIssue(issue: RedemptionCodeIssue) {
-  return isFailedRemoteCreation(issue) || Boolean(canGenerate.value && issue.remoteConfigurationId && !deletionHeld(issue))
+  if (reconcilingDeletionResults.value) return false
+  return isFailedRemoteCreation(issue) || Boolean(canGenerate.value && issue.remoteConfigurationId)
 }
 function updateDetailSelection(rows: RedemptionCodeIssue[]) {
   updateSelectedFailedIssues(rows)
   selectedDeletionIds.value = rows.filter(i => i.remoteConfigurationId && !deletionHeld(i)).map(i => i.id)
+  selectedDeletionReconcileIds.value = rows.filter(i => i.remoteConfigurationId && deletionHeld(i)).map(i => i.id)
 }
 function showTaskDeletion(issueIds?: Array<string | number>, startNew = true) {
-  if (selectedTaskId.value == null || !canGenerate.value) return
+  if (selectedTaskId.value == null || !canGenerate.value || reconcilingDeletionResults.value) return
   if (issueIds && !issueIds.length) return
   taskDeletionTarget.value = { taskId: selectedTaskId.value, taskNumber: selectedTaskDisplayId.value, issueIds: issueIds ? [...issueIds] : undefined, startNew }
   deletionPanelKey.value++; detailPane.value = 'deletion'
@@ -2093,9 +2097,52 @@ async function applyRewardPolicies() {
 }
 
 const deletingIssueId = ref<string | number>()
+const reconcilingDeletionResults = ref(false)
+const deletionReconcileProgress = ref('')
+const deletionReconcileBatchId = ref('')
+const deletionReconcileResults = ref<Array<{ issueId: string | number; configurationId: string; status: string; message: string }>>([])
+let deletionReconcileDisposed = false
+
+async function reconcileSelectedDeletions() {
+  const group = selectedGroup.value
+  if (!group || !canGenerate.value || reconcilingDeletionResults.value || deletingIssueId.value) return
+  const selected = new Set(selectedDeletionReconcileIds.value.map(String))
+  const issues = group.detail.issues.filter(issue => selected.has(String(issue.id)) && issue.remoteConfigurationId && deletionHeld(issue))
+  if (!issues.length) return
+  reconcilingDeletionResults.value = true
+  deletionReconcileBatchId.value = String(group.detail.batch.id)
+  deletionReconcileResults.value = []
+  let checked = 0, deleted = 0, kept = 0, pending = 0, failed = 0
+  try {
+    for (const issue of issues) {
+      if (deletionReconcileDisposed || String(selectedGroup.value?.detail.batch.id) !== String(group.detail.batch.id)) break
+      deletionReconcileProgress.value = `正在核对 ${checked + 1} / ${issues.length}：配置 ${issue.remoteConfigurationId}`
+      try {
+        const result = await api.redemption.reconcileDeletion(issue.id)
+        if (result.status === 'DELETED') deleted++
+        else if (result.status === 'KEPT') kept++
+        else pending++
+        deletionReconcileResults.value.push({ issueId: issue.id, configurationId: String(issue.remoteConfigurationId), status: result.status, message: result.message })
+      } catch (error) {
+        failed++
+        deletionReconcileResults.value.push({ issueId: issue.id, configurationId: String(issue.remoteConfigurationId), status: 'CHECK_FAILED', message: error instanceof Error ? error.message : '核对失败，请稍后重试' })
+      }
+      checked++
+    }
+    deletionReconcileProgress.value = `已核对 ${checked} / ${issues.length}：已确认删除 ${deleted}，已保留 ${kept}，结果待核对 ${pending}，核对失败 ${failed}`
+    if (!deletionReconcileDisposed) {
+      if (pending || failed || checked !== issues.length) ElMessage.warning(deletionReconcileProgress.value)
+      else ElMessage.success(deletionReconcileProgress.value)
+    }
+  } finally {
+    try { if (!deletionReconcileDisposed) await refreshRecoveryGroups() }
+    finally { reconcilingDeletionResults.value = false }
+  }
+}
+
 async function deleteRemoteConfiguration(issue: RedemptionCodeIssue) {
-  if (!canGenerate.value || deletingIssueId.value || !issue.remoteConfigurationId) return
-  if (detailMode.value) { showTaskDeletion([issue.id]); return }
+  if (!canGenerate.value || deletingIssueId.value || reconcilingDeletionResults.value || !issue.remoteConfigurationId) return
+  if (detailMode.value && !deletionHeld(issue)) { showTaskDeletion([issue.id]); return }
   deletingIssueId.value = issue.id
   try {
     if (deletionHeld(issue)) {
@@ -2654,6 +2701,7 @@ onMounted(async () => {
 onUnmounted(() => {
   chooseDownload()
   finishRegistration()
+  deletionReconcileDisposed = true
   window.removeEventListener('resize', resizeTaskDetail)
   if (indiaClock) window.clearInterval(indiaClock)
 })
@@ -3098,7 +3146,21 @@ onUnmounted(() => {
           <el-select v-model="detailStatus" clearable placeholder="全部状态" aria-label="筛选配置状态"><el-option v-for="status in detailStatusOptions" :key="status" :value="status" :label="status" /></el-select>
           <span>{{ filteredDetailIssues.length }} / {{ selectedGroup.detail.issues.length }} 条配置</span>
         </div>
-        <div class="task-selection-bar"><span>已选 {{ selectedDeletionIds.length }} 条可删除配置</span><el-button v-if="canGenerate" type="danger" :disabled="!selectedDeletionIds.length" @click="showTaskDeletion(selectedDeletionIds)">删除已选（{{ selectedDeletionIds.length }}）</el-button><el-button :disabled="!selectedDeletionIds.length && !selectedFailedIssueCount" @click="clearFailedIssueSelection">清除选择</el-button></div>
+        <div class="task-selection-bar">
+          <span>已选：可删除 {{ selectedDeletionIds.length }} 条 · 可核对删除结果 {{ selectedDeletionReconcileIds.length }} 条</span>
+          <el-button v-if="canGenerate" type="primary" :loading="reconcilingDeletionResults" :disabled="!selectedDeletionReconcileIds.length || Boolean(deletingIssueId)" @click="reconcileSelectedDeletions">核对已选删除结果（{{ selectedDeletionReconcileIds.length }}）</el-button>
+          <el-button v-if="canGenerate" type="danger" :disabled="!selectedDeletionIds.length || reconcilingDeletionResults || Boolean(deletingIssueId)" @click="showTaskDeletion(selectedDeletionIds)">删除已选（{{ selectedDeletionIds.length }}）</el-button>
+          <el-button :disabled="reconcilingDeletionResults || (!selectedDeletionIds.length && !selectedDeletionReconcileIds.length && !selectedFailedIssueCount)" @click="clearFailedIssueSelection">清除选择</el-button>
+        </div>
+        <p v-if="deletionReconcileProgress && deletionReconcileBatchId === String(selectedGroup.detail.batch.id)" class="selection-reconcile-progress" role="status">{{ deletionReconcileProgress }}</p>
+        <details v-if="deletionReconcileResults.length && deletionReconcileBatchId === String(selectedGroup.detail.batch.id)" class="selection-reconcile-results">
+          <summary>本次删除结果核对明细（{{ deletionReconcileResults.length }}）</summary>
+          <el-table :data="deletionReconcileResults" row-key="issueId" max-height="240">
+            <el-table-column prop="configurationId" label="配置 ID" width="100" />
+            <el-table-column label="核对结果" width="140"><template #default="{ row }">{{ ({ DELETED: '已确认删除', UNKNOWN: '结果待核对', DELETING: '删除仍在执行', KEPT: '配置已保留', CHECKED: '配置待确认', CHECK_FAILED: '核对失败' } as Record<string, string>)[row.status] || row.status }}</template></el-table-column>
+            <el-table-column prop="message" label="说明" min-width="260" />
+          </el-table>
+        </details>
         <div v-if="failedRemoteCreationCount" class="group-detail-toolbar">
           <span>当前盘口有 {{ failedRemoteCreationCount }} 条远端配置生成失败；勾选后可批量重试。</span>
           <el-button type="warning" :disabled="!selectedFailedIssueCount || isRepairing(selectedGroup)" :loading="retryingSelectedFailedTasks" @click="retrySelectedFailedRemoteCreations">批量重试已选（{{ selectedFailedIssueCount }}）</el-button>
@@ -3122,7 +3184,7 @@ onUnmounted(() => {
           <el-table-column label="任务奖励" width="110"><template #default="{ row }">{{ formatAmount(row.bonusAmount) }}–{{ formatAmount(row.bonusMaxAmount || row.bonusAmount) }}</template></el-table-column>
           <el-table-column label="每码领取上限" width="116"><template #default="{ row }">{{ reusedIssueLimitLabel(selectedGroup, row) }}</template></el-table-column>
           <el-table-column label="状态" width="116"><template #default="{ row }"><el-tag :type="issueStatus(row).type" size="small">{{ issueStatus(row).text }}</el-tag></template></el-table-column>
-          <el-table-column label="操作" width="188" :fixed="narrowTaskDetail ? undefined : 'right'"><template #default="{ row }"><div class="configuration-row-actions"><el-button v-if="canGenerate && row.remoteConfigurationId" link type="danger" :loading="deletingIssueId === row.id" :disabled="Boolean(deletingIssueId)" @click="deleteRemoteConfiguration(row)">{{ deletionHeld(row) ? '核对删除结果' : '删除配置' }}</el-button><el-button v-if="canGenerate && !deletionHeld(row)" link type="primary" :disabled="checkingRewardPolicy || applyingRewardPolicy" @click="inspectRewardPolicies(row)">核验奖励</el-button><el-button v-if="canGenerate && !deletionHeld(row)" link type="warning" :disabled="checkingRecovery || rebuildingMissing" @click="inspectMissingConfigurations(row)">{{ row.recovery ? '核验 / 重试重建' : '核验缺失' }}</el-button><el-button v-if="canCreatePendingRemoteConfiguration(row)" link type="primary" :loading="retryingIssueId === row.id" @click="createOnePendingRemoteConfiguration(row)">创建此配置</el-button><el-button v-if="canReuseExistingConfiguration(row)" link type="primary" :loading="reusingConfigurations" @click="reuseExistingConfigurations(row)">核验复用</el-button><el-button v-if="canRetryRemoteCreation(row)" link type="primary" :loading="retryingIssueId === row.id" :disabled="retryingSelectedFailedTasks" @click="retryRemoteCreation(row)">{{ row.workflowStatus === 'CREATING_REMOTE' ? '恢复重试' : '重试创建' }}</el-button></div></template></el-table-column>
+          <el-table-column label="操作" width="188" :fixed="narrowTaskDetail ? undefined : 'right'"><template #default="{ row }"><div class="configuration-row-actions"><el-button v-if="canGenerate && row.remoteConfigurationId" link type="danger" :loading="deletingIssueId === row.id" :disabled="Boolean(deletingIssueId) || reconcilingDeletionResults" @click="deleteRemoteConfiguration(row)">{{ deletionHeld(row) ? '核对删除结果' : '删除配置' }}</el-button><el-button v-if="canGenerate && !deletionHeld(row)" link type="primary" :disabled="checkingRewardPolicy || applyingRewardPolicy" @click="inspectRewardPolicies(row)">核验奖励</el-button><el-button v-if="canGenerate && !deletionHeld(row)" link type="warning" :disabled="checkingRecovery || rebuildingMissing" @click="inspectMissingConfigurations(row)">{{ row.recovery ? '核验 / 重试重建' : '核验缺失' }}</el-button><el-button v-if="canCreatePendingRemoteConfiguration(row)" link type="primary" :loading="retryingIssueId === row.id" @click="createOnePendingRemoteConfiguration(row)">创建此配置</el-button><el-button v-if="canReuseExistingConfiguration(row)" link type="primary" :loading="reusingConfigurations" @click="reuseExistingConfigurations(row)">核验复用</el-button><el-button v-if="canRetryRemoteCreation(row)" link type="primary" :loading="retryingIssueId === row.id" :disabled="retryingSelectedFailedTasks" @click="retryRemoteCreation(row)">{{ row.workflowStatus === 'CREATING_REMOTE' ? '恢复重试' : '重试创建' }}</el-button></div></template></el-table-column>
         </el-table>
         </section>
         <div class="drawer-actions">
@@ -3159,7 +3221,10 @@ onUnmounted(() => {
 .task-config-filters > .el-input { width: 300px; }
 .task-config-filters > .el-select { width: 180px; }
 .task-config-filters > span, .task-selection-bar > span { color: var(--el-text-color-secondary); font-size: 13px; }
-.task-selection-bar { display: flex; align-items: center; gap: 12px; padding: 12px 0; }
+.task-selection-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 12px 0; }
+.selection-reconcile-progress { color: var(--el-text-color-secondary); font-size: 13px; font-variant-numeric: tabular-nums; }
+.selection-reconcile-results { margin-bottom: 12px; font-size: 13px; }
+.selection-reconcile-results summary { cursor: pointer; margin-bottom: 8px; }
 .configuration-row-actions { display: flex; flex-wrap: wrap; gap: 6px 12px; }
 .configuration-row-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .configuration-expanded { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 24px; margin: 0; padding: 16px 24px; }

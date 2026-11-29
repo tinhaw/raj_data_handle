@@ -18,6 +18,7 @@ from packages.domain.services.erp_redemption_remote_gate import (
     authorize_erp_redemption_remote_execution,
 )
 from packages.domain.services.erp_redemption_remote_http_adapter import (
+    ErpRedemptionRemoteHttpError,
     ErpRemoteAccountReadGrant,
     RajAdminGiftCodeAdapter,
 )
@@ -65,7 +66,27 @@ async def operate_compatibility_deletion(
                 execution_authorized=operation == "permission" or payload.execution_confirmed,
             )
         if operation == "permission":
-            return {"allowed": True}
+            # A proven-absent plan records a local tombstone; it never sends DELETE.
+            # Execute still requires the native permission regardless of this read-only check.
+            preview = (
+                (
+                    await session.execute(
+                        text("""SELECT snapshot_json,remote_json
+                    FROM erp_compat_redemption_deletions
+                    WHERE requested_issue_id=:issue AND configuration_id=:config
+                      AND status='CHECKED'"""),
+                        {"issue": payload.issue_id, "config": payload.remote_configuration_id},
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if (
+                preview
+                and json.loads(preview["snapshot_json"])["accountId"] == payload.account_id
+                and json.loads(preview["remote_json"]).get("state") == "ABSENT"
+            ):
+                return {"allowed": True}
         envelope = credential_envelope_for_account(account=account, source=source)
         if envelope is None:
             raise ValueError("统一远端账号凭据不完整。")
@@ -120,6 +141,9 @@ async def operate_compatibility_deletion(
                 operation="CHECK",
                 capability="ERP_REMOTE_CHECK",
             )
+            if operation == "permission":
+                await adapter.require_delete_permission(grant=read_grant)
+                return {"allowed": True}
             if operation == "execute":
                 result = await asyncio.wait_for(
                     adapter.delete_configuration(
@@ -135,6 +159,29 @@ async def operate_compatibility_deletion(
                     timeout=75,
                 )
     except (ValueError, TimeoutError, ErpCompatibilityIdError) as exc:
+        failure = {
+            "issue_id": payload.issue_id,
+            "configuration_id": payload.remote_configuration_id,
+            "failure_phase": getattr(exc, "deletion_stage", None) or operation.upper(),
+            "reason_code": getattr(exc, "reason_code", None) or "DELETE_CHECK_FAILED",
+        }
+        http_status = getattr(exc, "http_status", None)
+        if isinstance(http_status, int) and 100 <= http_status <= 599:
+            failure["http_status"] = http_status
+        # Never persist raw remote responses/messages or credentials in audit metadata.
+        message = str(exc) or "删除核验超时；请只读核对结果。"
+        if (
+            isinstance(exc, ErpRedemptionRemoteHttpError)
+            and exc.reason_code == "REMOTE_BUSINESS_REJECTED"
+        ):
+            message = "远端后台按业务规则拒绝了请求，请核对远端操作要求。"
+        if operation == "execute":
+            phase = {
+                "PRE_DELETE_CHECK": "执行前权限或身份检查",
+                "DELETE_REQUEST": "远端删除请求",
+                "POST_DELETE_READBACK": "删除后的回读核验",
+            }.get(failure["failure_phase"], "删除执行检查")
+            message = f"{phase}未通过：{message}"
         await write_audit(
             session,
             action="erp_compatibility_redemption.delete_" + operation,
@@ -142,15 +189,10 @@ async def operate_compatibility_deletion(
             target_type="erp_compatibility_remote_account",
             target_id=str(payload.account_id),
             result="failure",
-            metadata={
-                "issue_id": payload.issue_id,
-                "configuration_id": payload.remote_configuration_id,
-            },
+            metadata=failure,
         )
         await session.commit()
-        raise ErpCompatibilityRemoteExecutionError(
-            str(exc) or "删除核验超时；请只读核对结果。"
-        ) from exc
+        raise ErpCompatibilityRemoteExecutionError(message) from exc
     await write_audit(
         session,
         action="erp_compatibility_redemption.delete_" + operation,

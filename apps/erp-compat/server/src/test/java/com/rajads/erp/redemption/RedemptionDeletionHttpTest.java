@@ -40,7 +40,7 @@ class RedemptionDeletionHttpTest {
  private String path(Fixture f,String action){return "/api/v1/redemption-campaigns/code-tasks/"+f.alias()+"/deletion/"+action;}
  private org.springframework.test.web.servlet.ResultActions apply(Fixture f,JsonNode preview) throws Exception {
   return mvc.perform(post(path(f,"confirm")).session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
-   .content(mapper.writeValueAsString(java.util.Map.of("deletionId",preview.path("id").asLong(),"rowVersion",preview.path("rowVersion").asLong(),"confirmed",true,"configurationId","3403"))));
+   .content(mapper.writeValueAsString(java.util.Map.of("deletionId",preview.path("id").asLong(),"rowVersion",preview.path("rowVersion").asLong(),"confirmed",true,"configurationId","3403","sharedConfirmed",true))));
  }
  private JsonNode unknownForKeep(Fixture f) throws Exception {
   var preview=send(f.session(),path(f,"preview"),"{}");
@@ -127,6 +127,7 @@ class RedemptionDeletionHttpTest {
  @Test void identicalConfigurationIdsAcrossMarketsAreBothIncluded() throws Exception {
   var a=fixture("MARKET_A");var b=fixture("MARKET_B");
   jdbc.update("update erp_compat_redemption_code_batches set task_id=? where id=?",taskId(a),b.batch());
+  jdbc.update("update erp_compat_redemption_code_batches set task_id=? where id in (?,?)",taskId(a),a.originalBatch(),b.originalBatch());
   var plan=bulkPreview(a);assertThat(plan.path("items").size()).isEqualTo(2);
   plan=bulkConfirm(a,plan);plan=bulkNext(a,plan);plan=bulkNext(a,plan);
   assertThat(plan.path("status").asText()).isEqualTo("FINISHED");
@@ -141,7 +142,7 @@ class RedemptionDeletionHttpTest {
    assertThat(item.at("/plan/parameters/claimDate").asText()).isNotBlank();
    assertThat(item.at("/plan/parameters/marketName").asText()).isNotBlank();
    assertThat(item.at("/plan/remote/giftCode").asText()).startsWith("090");
-   assertThat(item.path("sharedTasks").size()).isEqualTo(2);
+   assertThat(item.path("sharedTasks").size()).isEqualTo(1);
   }
   mvc.perform(post(bulkPath(f)+"/"+plan.path("id").asLong()+"/confirm").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
     .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",plan.path("rowVersion").asLong(),"taskNumber",plan.path("taskNumber").asText(),"confirmed",true)))).andExpect(status().isConflict());
@@ -182,7 +183,9 @@ class RedemptionDeletionHttpTest {
   plan=bulkNext(f,plan);assertThat(plan.path("status").asText()).isEqualTo("PAUSED");
   verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
  }
- private Fixture multiFixture(String suffix) throws Exception {
+ private Fixture multiFixture(String suffix) throws Exception {return multiFixture(suffix,false);}
+ private Fixture multiFixture(String suffix,boolean crossTask) throws Exception {return multiFixture(suffix,crossTask,false);}
+ private Fixture multiFixture(String suffix,boolean crossTask,boolean mixed) throws Exception {
   var session=login();long market=market(session,"BULK_"+suffix);account(session,market,"bulk-"+suffix.toLowerCase());
   var original=group(session,market,"BULK_OWNER_"+suffix,1,true);var alias=group(session,market,"BULK_ALIAS_"+suffix,1,true);
   for(int n=0;n<2;n++){
@@ -190,11 +193,13 @@ class RedemptionDeletionHttpTest {
    String id=""+(3403+n), code="090"+(5+n)+"raj7days0";
    jdbc.update("update erp_compat_redemption_code_issues set remote_configuration_id=?,remote_reference_id=?,remote_group_key=?,workflow_status='CODE_IMPORTED',state='GENERATED',redemption_code=? where id=?",id,id,"group-"+id,code,owner);
    jdbc.update("insert into erp_compat_redemption_issue_codes(issue_id,code_index,remote_market_id,code) values(?,?,?,?)",owner,0,market,code);
-   jdbc.update("update erp_compat_redemption_code_issues set reused_from_issue_id=?,workflow_status='CREATED' where id=?",owner,linked);
+   if(mixed && n==1)jdbc.update("update erp_compat_redemption_code_issues set remote_configuration_id='3504',remote_reference_id='3504',remote_group_key='group-3504',workflow_status='CREATED' where id=?",linked);
+   else jdbc.update("update erp_compat_redemption_code_issues set reused_from_issue_id=?,workflow_status='CREATED' where id=?",owner,linked);
   }
   when(executor.deletion(any(),any(),any(),eq("permission"),isNull())).thenReturn(mapper.readTree("{\"allowed\":true}"));
   when(executor.deletion(any(),any(),any(),eq("preview"),isNull())).thenAnswer(c->bulkRemote(c.getArgument(2),"PRESENT","a"));
   when(executor.deletion(any(),any(),any(),eq("execute"),any())).thenAnswer(c->bulkRemote(c.getArgument(2),"ABSENT","a"));
+  if(!crossTask)jdbc.update("update erp_compat_redemption_code_batches set task_id=? where id=?",alias.at("/batch/taskId").asLong(),original.at("/batch/id").asLong());
   return new Fixture(session,original.at("/issues/0/id").asLong(),alias.at("/issues/0/id").asLong(),alias.at("/batch/id").asLong(),original.at("/batch/id").asLong());
  }
  private JsonNode bulkRemote(String id,String state,String fingerprint) throws Exception {
@@ -227,7 +232,7 @@ class RedemptionDeletionHttpTest {
  }
  @Test void taskDeletionRequiresTaskNumberAndFrozenScopeAndDoesNotWriteOnCancel() throws Exception {
   var f=multiFixture("SCOPE");var plan=bulkPreview(f);
-  assertThat(plan.at("/items/0/sharedTasks").size()).isEqualTo(2);
+  assertThat(plan.at("/items/0/sharedTasks").size()).isEqualTo(1);
   mvc.perform(post(bulkPath(f)+"/"+plan.path("id").asLong()+"/confirm").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
     .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",plan.path("rowVersion").asLong(),"taskNumber","wrong","confirmed",true)))).andExpect(status().isBadRequest());
   jdbc.update("update erp_compat_redemption_code_issues set remote_configuration_id='9999' where id=?",f.owner());
@@ -351,16 +356,16 @@ class RedemptionDeletionHttpTest {
   var f=multiFixture("DETAIL_PAGE");
   var result=mapper.readTree(mvc.perform(get("/api/v1/redemption-campaigns/tasks/"+taskId(f)).session(f.session()))
       .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
-  assertThat(result.path("batches").size()).isEqualTo(1);
-  assertThat(result.at("/batches/0/batch/id").asLong()).isEqualTo(f.batch());
+  assertThat(result.path("batches").size()).isEqualTo(2);
+  assertThat(result.at("/batches/1/batch/id").asLong()).isEqualTo(f.batch());
   assertThat(result.at("/batches/0/issues").size()).isEqualTo(2);
-  assertThat(result.path("campaigns").size()).isEqualTo(1);
+  assertThat(result.path("campaigns").size()).isEqualTo(2);
   mvc.perform(get("/api/v1/redemption-campaigns/tasks/999999999").session(f.session())).andExpect(status().isNotFound());
   verifyNoInteractions(executor);
  }
  @Test void selectedDeletionCannotExpandOnResumeOrReachOtherTasks() throws Exception {
   var f=multiFixture("SELECTED");
-  for(String body:java.util.List.of("{\"issueIds\":[]}","{\"issueIds\":["+f.owner()+"]}","{\"issueIds\":[null]}")) {
+  for(String body:java.util.List.of("{\"issueIds\":[]}","{\"issueIds\":[999999999]}","{\"issueIds\":[null]}")) {
    mvc.perform(post(bulkPath(f)+"/preview").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isBadRequest());
   }
   verifyNoInteractions(executor);
@@ -390,6 +395,112 @@ class RedemptionDeletionHttpTest {
   assertThat(plan.path("status").asText()).isEqualTo("FINISHED");
   verify(executor,times(1)).deletion(any(),any(),eq("3403"),eq("execute"),any());
   verify(executor,never()).deletion(any(),any(),eq("3404"),any(),any());
+ }
+
+ private JsonNode sharedPreview(Fixture f,JsonNode plan,long... ids) throws Exception {
+  return send(f.session(),bulkPath(f)+"/"+plan.path("id").asLong()+"/shared-preview",mapper.writeValueAsString(java.util.Map.of(
+      "rowVersion",plan.path("rowVersion").asLong(),"issueIds",java.util.Arrays.stream(ids).boxed().toList())));
+ }
+ private JsonNode confirmShared(Fixture f,JsonNode plan) throws Exception {
+  return send(f.session(),bulkPath(f)+"/"+plan.path("id").asLong()+"/confirm",mapper.writeValueAsString(java.util.Map.of(
+      "rowVersion",plan.path("rowVersion").asLong(),"taskNumber",plan.path("taskNumber").asText(),"confirmed",true,"sharedConfirmed",true)));
+ }
+ @Test void crossTaskConfigurationsDefaultToSkippedAndOrdinaryConsentCannotDeleteThem() throws Exception {
+  var f=multiFixture("SHARED_DEFAULT",true);var plan=bulkPreview(f);
+  for(var entry:plan.path("items"))assertThat(entry.path("status").asText()).isEqualTo("SHARED_SKIPPED");
+  assertThat(plan.path("sharedReview").asBoolean()).isFalse();
+  mvc.perform(post(bulkPath(f)+"/"+plan.path("id").asLong()+"/confirm").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",plan.path("rowVersion").asLong(),"taskNumber",plan.path("taskNumber").asText(),"confirmed",true,"sharedConfirmed",true))))
+      .andExpect(status().isConflict());
+  bulkNext(f,plan);
+  verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
+  verify(executor,never()).deletion(any(),any(),any(),eq("permission"),any());
+  assertThat(jdbc.queryForObject("select count(*) from erp_compat_redemption_issue_codes where issue_id in (select id from erp_compat_redemption_code_issues where batch_id=?)",Integer.class,f.originalBatch())).isEqualTo(2);
+ }
+ @Test void singleDeletionAlsoRequiresAnExplicitSharedDecision() throws Exception {
+  var f=fixture("SINGLE_SHARED");var plan=send(f.session(),path(f,"preview"),"{}");
+  mvc.perform(post(path(f,"confirm")).session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("deletionId",plan.path("id").asLong(),"rowVersion",plan.path("rowVersion").asLong(),"configurationId","3403","confirmed",true))))
+      .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("SHARED_DELETE_CONFIRMATION_REQUIRED"));
+  verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
+  assertThat(jdbc.queryForObject("select remote_deletion_state from erp_compat_redemption_code_issues where id=?",String.class,f.owner())).isNull();
+  apply(f,plan).andExpect(status().isOk());
+ }
+ @Test void selectedSharedPreviewNeedsASecondConfirmationAndCannotExpandOrReplay() throws Exception {
+  var f=multiFixture("SHARED_CHOICE",true);var ordinary=bulkPreview(f);
+  for(String body:java.util.List.of("{\"rowVersion\":"+ordinary.path("rowVersion")+",\"issueIds\":[]}",
+      "{\"rowVersion\":"+ordinary.path("rowVersion")+",\"issueIds\":[999999999]}"))
+   mvc.perform(post(bulkPath(f)+"/"+ordinary.path("id").asLong()+"/shared-preview").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isBadRequest());
+  var selected=sharedPreview(f,ordinary,f.alias());selected=bulkNext(f,selected);
+  assertThat(selected.path("items").size()).isEqualTo(1);assertThat(selected.path("sharedReview").asBoolean()).isTrue();
+  assertThat(selected.at("/items/0/status").asText()).isEqualTo("CHECKED");
+  assertThat(selected.at("/items/0/sharedTasks").size()).isEqualTo(2);
+  mvc.perform(post(bulkPath(f)+"/"+selected.path("id").asLong()+"/confirm").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",selected.path("rowVersion").asLong(),"taskNumber",selected.path("taskNumber").asText(),"confirmed",true))))
+      .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("SHARED_DELETE_CONFIRMATION_REQUIRED"));
+  verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
+  mvc.perform(post(bulkPath(f)+"/"+ordinary.path("id").asLong()+"/shared-preview").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",ordinary.path("rowVersion").asLong(),"issueIds",java.util.List.of(f.alias()))))).andExpect(status().isConflict());
+  var done=bulkNext(f,confirmShared(f,selected));assertThat(done.path("status").asText()).isEqualTo("FINISHED");
+  bulkNext(f,done);
+  verify(executor,times(1)).deletion(any(),any(),eq("3403"),eq("execute"),any());
+  verify(executor,never()).deletion(any(),any(),eq("3404"),eq("execute"),any());
+  assertThat(jdbc.queryForObject("select after_json from erp_compat_audit_logs where action='REDEMPTION_TASK_DELETE_CONFIRMED' and entity_id=?",String.class,done.path("id").asText())).contains("\"sharedConfirmed\":true","3403").doesNotContain("3404");
+ }
+ @Test void repreviewAfterSharedChoiceResetsOptInAndDoesNotCarryConsentIntoRecovery() throws Exception {
+  var f=multiFixture("SHARED_RESUME",true);var plan=bulkPreview(f);
+  plan=bulkNext(f,sharedPreview(f,plan,f.alias()));
+  var next=send(f.session(),bulkPath(f)+"/preview","{\"resumeJobId\":"+plan.path("id").asLong()+"}");
+  next=bulkNext(f,next);
+  assertThat(next.path("sharedReview").asBoolean()).isFalse();
+  assertThat(next.at("/items/0/status").asText()).isEqualTo("SHARED_SKIPPED");
+  verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
+ }
+ @Test void legacyRunningJobCannotUseOldGeneralConsentForSharedConfigurations() throws Exception {
+  var f=multiFixture("SHARED_LEGACY",true);var plan=bulkPreview(f);long job=plan.path("id").asLong();
+  var scope=(com.fasterxml.jackson.databind.node.ArrayNode)mapper.readTree(jdbc.queryForObject("select scope_json from erp_compat_redemption_task_deletions where id=?",String.class,job));
+  scope.forEach(n->((com.fasterxml.jackson.databind.node.ObjectNode)n).remove("sharedApproved"));
+  String entries=jdbc.queryForObject("select items_json from erp_compat_redemption_task_deletions where id=?",String.class,job).replace("SHARED_SKIPPED","CHECKED");
+  jdbc.update("update erp_compat_redemption_task_deletions set scope_json=?,items_json=?,status='RUNNING' where id=?",scope.toString(),entries,job);
+  var loaded=mapper.readTree(mvc.perform(get(bulkPath(f)).session(f.session())).andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
+  assertThat(loaded.at("/items/0/status").asText()).isEqualTo("SHARED_SKIPPED");
+  plan=bulkNext(f,plan);plan=bulkNext(f,plan);
+  assertThat(plan.path("status").asText()).isEqualTo("FINISHED");
+  verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
+ }
+
+ @Test void ordinaryItemsProceedWhileSharedItemsWaitForASeparateDecision() throws Exception {
+  var f=multiFixture("SHARED_MIXED",true,true);var plan=bulkPreview(f);
+  assertThat(plan.at("/items/0/status").asText()).isEqualTo("SHARED_SKIPPED");
+  assertThat(plan.at("/items/1/status").asText()).isEqualTo("CHECKED");
+  mvc.perform(post(bulkPath(f)+"/"+plan.path("id").asLong()+"/shared-preview").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",plan.path("rowVersion").asLong(),"issueIds",java.util.List.of(f.alias())))))
+      .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("NON_SHARED_DELETE_PENDING"));
+  plan=bulkNext(f,bulkConfirm(f,plan));assertThat(plan.path("status").asText()).isEqualTo("FINISHED");
+  assertThat(plan.at("/items/0/status").asText()).isEqualTo("SHARED_SKIPPED");
+  assertThat(plan.at("/items/1/status").asText()).isEqualTo("DELETED");
+  verify(executor,times(1)).deletion(any(),any(),eq("3504"),eq("execute"),any());
+  verify(executor,never()).deletion(any(),any(),eq("3403"),eq("execute"),any());
+  assertThat(jdbc.queryForObject("select count(*) from erp_compat_redemption_issue_codes where issue_id=?",Integer.class,f.owner())).isEqualTo(1);
+  var selected=bulkNext(f,sharedPreview(f,plan,f.alias()));
+  assertThat(selected.path("items").size()).isEqualTo(1);assertThat(selected.path("sharedReview").asBoolean()).isTrue();
+  verify(executor,never()).deletion(any(),any(),eq("3403"),eq("execute"),any());
+ }
+ @Test void sharedChoiceCannotSelectAnUnknownOldRequestOrReplayIt() throws Exception {
+  var f=multiFixture("SHARED_UNKNOWN",true);unknownForKeep(f);
+  when(executor.deletion(any(),any(),eq("3404"),eq("execute"),any())).thenReturn(bulkRemote("3404","ABSENT","a"));
+  var plan=bulkPreview(f);
+  assertThat(plan.at("/items/0/status").asText()).isEqualTo("UNKNOWN");
+  assertThat(plan.at("/items/1/status").asText()).isEqualTo("SHARED_SKIPPED");
+  mvc.perform(post(bulkPath(f)+"/"+plan.path("id").asLong()+"/shared-preview").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("rowVersion",plan.path("rowVersion").asLong(),"issueIds",java.util.List.of(f.alias())))))
+      .andExpect(status().isBadRequest());
+  long other=plan.at("/items/1/issueId").asLong();var selected=bulkNext(f,sharedPreview(f,plan,other));
+  var done=bulkNext(f,confirmShared(f,selected));assertThat(done.at("/items/0/status").asText()).isEqualTo("DELETED");
+  assertThat(jdbc.queryForMap("select status,remote_attempted from erp_compat_redemption_deletions where owner_issue_id=?",f.owner()))
+      .containsEntry("status","UNKNOWN").containsEntry("remote_attempted",true);
+  verify(executor,times(1)).deletion(any(),any(),eq("3403"),eq("execute"),any());
+  verify(executor,times(1)).deletion(any(),any(),eq("3404"),eq("execute"),any());
  }
 
     private long market(MockHttpSession session, String code) throws Exception {

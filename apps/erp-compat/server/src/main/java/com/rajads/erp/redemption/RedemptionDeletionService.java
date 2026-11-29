@@ -32,7 +32,9 @@ public class RedemptionDeletionService {
  public record View(Long id, Long rowVersion, String status, String configurationId,
      RedemptionRecoveryService.Snapshot parameters, JsonNode remote, String message, Observation observation) { }
  public record Observation(String state, String checkedAt, String message) { }
- public record Confirm(Long deletionId, Long rowVersion, boolean confirmed, String configurationId) { }
+ public record Confirm(Long deletionId, Long rowVersion, boolean confirmed, String configurationId,Boolean sharedConfirmed) {
+  public Confirm(Long deletionId,Long rowVersion,boolean confirmed,String configurationId){this(deletionId,rowVersion,confirmed,configurationId,false);}
+ }
  public record KeepConfirm(Long deletionId,Long rowVersion,boolean confirmed,String configurationId,String fingerprint,boolean previousRequestEnded,String snapshotFingerprint) { }
  private static final String KEEP_ACTION="REDEMPTION_DELETE_KEEP_CONFIRMED";
  private TransactionTemplate tx(){return new TransactionTemplate(tm);}
@@ -78,7 +80,13 @@ public class RedemptionDeletionService {
   var original=tx().execute(s->{var d=deletions.findById(request.deletionId()).orElseThrow(RedemptionDeletionService::changed);
    owned(d,issueId); if(!Objects.equals(d.getConfigurationId(),request.configurationId())) throw changed();
    if(!"CHECKED".equals(d.getStatus()) || !Objects.equals(d.getRowVersion(),request.rowVersion()) || d.getUpdatedAt().isBefore(Instant.now().minusSeconds(300))) throw changed();
-   return view(d);
+   var plan=view(d);
+   var requestedTask=batches.findById(issue(issueId).getBatchId()).orElseThrow(RedemptionDeletionService::changed).getTaskId();
+   boolean shared=plan.parameters().sharedBatches().stream().map(b->batches.findById(b.id()).orElseThrow(RedemptionDeletionService::changed))
+       .anyMatch(b->!Objects.equals(requestedTask,b.getTaskId()));
+   if(shared && !Boolean.TRUE.equals(request.sharedConfirmed()))
+    throw ApiException.conflict("SHARED_DELETE_CONFIRMATION_REQUIRED","该配置被其他任务共享，默认不删除；请在任务删除页面单独选择并确认共享影响");
+   return plan;
   });
   // Verify permission before reserving. A rejected permission cannot masquerade as an uncertain write.
   requirePermission(original);
@@ -87,7 +95,7 @@ public class RedemptionDeletionService {
        || !original.parameters().equals(recovery.policySnapshot(issueId))) throw changed();
    var owner=issue(d.getOwnerIssueId());owner.setRemoteDeletionState("DELETING");issues.saveAndFlush(owner);
    d.setStatus("DELETING");deletions.saveAndFlush(d);progress.refreshRelated(owner.getId());batches.flush();
-   audit.record("REDEMPTION_DELETE_RESERVED","REDEMPTION_DELETION",d.getId().toString(),null,null,java.util.Map.of("configurationId",d.getConfigurationId()));return view(d);
+   audit.record("REDEMPTION_DELETE_RESERVED","REDEMPTION_DELETION",d.getId().toString(),null,null,java.util.Map.of("configurationId",d.getConfigurationId(),"sharedConfirmed",Boolean.TRUE.equals(request.sharedConfirmed())));return view(d);
   });
   try{
    // An explicitly confirmed task deletion may tombstone a proven missing configuration.

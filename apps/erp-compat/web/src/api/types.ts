@@ -608,10 +608,11 @@ export interface RedemptionTaskDeletionView {
   status: 'CHECKING' | 'CHECKED' | 'RUNNING' | 'PAUSED' | 'FINISHED' | 'STOPPED'
   busy: boolean
   selectedOnly?: boolean
+  sharedReview?: boolean
   items: Array<{
     issueId: string | number
     configurationId?: string
-    status: 'WAITING' | 'CHECKED' | 'SKIPPED' | 'BLOCKED' | 'UNKNOWN' | 'DELETED' | 'KEPT'
+    status: 'WAITING' | 'CHECKED' | 'SKIPPED' | 'SHARED_SKIPPED' | 'BLOCKED' | 'UNKNOWN' | 'DELETED' | 'KEPT'
     message: string
     plan?: RedemptionDeletionView
     sharedTasks: string[]

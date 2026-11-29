@@ -7,7 +7,7 @@ const require = createRequire(new URL('../apps/erp-compat/web/package.json', imp
 const ts = require('typescript')
 const source = readFileSync(new URL('../apps/erp-compat/web/src/modules/redemption/RedemptionTaskDeletionDialog.vue', import.meta.url), 'utf8')
 const script = source.split('<script setup lang="ts">')[1].split('</script>')[0].replace(/^import .*$/gm, '')
-const job = (status, overrides = {}) => ({ id: 1, rowVersion: 1, taskId: 5, taskNumber: '202611120002', status, busy: false, items: [{ issueId: 10, configurationId: '3436', status: 'CHECKED', sharedTasks: ['202611120001', '202611120002'] }], ...overrides })
+const job = (status, overrides = {}) => ({ id: 1, rowVersion: 1, taskId: 5, taskNumber: '202611120002', status, busy: false, items: [{ issueId: 10, configurationId: '3436', status: 'CHECKED', sharedTasks: ['202611120002'] }], ...overrides })
 function fixture({ latest = null, next, props = {} } = {}) {
   const calls = []; let mounted, unmounted
   const context = vm.createContext({ Error, defineProps: () => ({taskId:5, taskNumber:'202611120002', ...props}), defineEmits: () => event => calls.push(event),
@@ -27,7 +27,7 @@ function fixture({ latest = null, next, props = {} } = {}) {
 }
 test('opening previews all configuration scopes without submitting deletion',async()=>{
   const f=fixture();await f.mount();assert.equal(f.value('plan.value.status'),'CHECKED')
-  assert.ok(!f.calls.includes('confirm'));assert.equal(f.value('otherTasks.value.join(",")'),'202611120001')
+  assert.ok(!f.calls.includes('confirm'));assert.equal(f.value('otherTasks.value.join(",")'),'')
   f.close();assert.ok(!f.calls.includes('confirm'))
 })
 test('task number and explicit acknowledgement are required before confirmation',async()=>{
@@ -131,4 +131,41 @@ test('remaining preview references the previous frozen job instead of expanding 
   await f.mount();await f.context.prepareRemaining()
   assert.deepEqual(f.calls.find(c=>c?.previewArgs).previewArgs,[5,undefined,1])
   assert.ok(!f.calls.includes('confirm'))
+})
+
+test('all shared items are skipped even for an old CHECKED view and general acknowledgement cannot confirm', async () => {
+  const f=fixture({latest:job('CHECKED',{items:[{issueId:10,status:'CHECKED',sharedTasks:['202611120001','202611120002']}]})})
+  await f.mount();assert.equal(f.value('readyCount.value'),0);assert.equal(f.value('sharedSkippedCount.value'),1)
+  assert.equal(f.value('stageTitle.value'),'预检结束，共享配置已默认跳过')
+  f.value("acknowledged.value=true;enteredTaskNumber.value='202611120002'")
+  await f.context.confirm();assert.ok(!f.calls.includes('confirm'))
+  assert.equal(f.value('sharedDecisionOpen.value'),false);assert.equal(f.value('selectedSharedIds.value.length'),0)
+})
+test('shared selection waits for non-shared processing and always opens unchecked', async () => {
+  const f=fixture({latest:job('CHECKED',{items:[
+    {issueId:10,status:'CHECKED',sharedTasks:['202611120002']},
+    {issueId:11,status:'SHARED_SKIPPED',sharedTasks:['202611120001','202611120002']},
+  ]})});await f.mount()
+  assert.equal(f.value('readyCount.value'),1);assert.equal(f.value('sharedSkippedCount.value'),1)
+  assert.equal(f.value('canChooseShared.value'),false)
+  f.value('selectedSharedIds.value=[11]');await f.context.prepareSelectedShared()
+  assert.ok(!f.calls.includes('confirm'));assert.ok(!f.calls.includes('preview'))
+  f.context.toggleSharedDecision();assert.equal(f.value('selectedSharedIds.value.length'),0)
+})
+test('explicit shared preview freezes only chosen items and resets every deletion acknowledgement', async () => {
+  const f=fixture({latest:job('CHECKED',{items:[
+    {issueId:11,status:'SHARED_SKIPPED',sharedTasks:['202611120001','202611120002']},
+    {issueId:12,status:'SHARED_SKIPPED',sharedTasks:['202611120001','202611120002']},
+  ]})});await f.mount()
+  f.context.api.redemption.previewSharedTaskDeletion=async(plan,ids)=>{
+    f.calls.push({sharedIds:[...ids],oldJob:plan.id});return job('CHECKED',{id:2,sharedReview:true,items:[{issueId:11,status:'CHECKED',sharedTasks:['202611120001','202611120002']}]})
+  }
+  f.context.updateSharedSelection([{issueId:11},{issueId:99}])
+  f.value("acknowledged.value=true;enteredTaskNumber.value='202611120002'")
+  await f.context.prepareSelectedShared()
+  assert.deepEqual(f.calls.find(c=>c?.sharedIds),{sharedIds:[11],oldJob:1})
+  assert.equal(f.value('readyCount.value'),1);assert.equal(f.value('plan.value.sharedReview'),true)
+  assert.equal(f.value('acknowledged.value'),false);assert.equal(f.value('enteredTaskNumber.value'),'')
+  assert.equal(f.value('selectedSharedIds.value.length'),0)
+  assert.ok(!f.calls.includes('confirm'));await f.context.confirm();assert.ok(!f.calls.includes('confirm'))
 })

@@ -11,11 +11,17 @@ const working = ref(false)
 const error = ref('')
 const enteredTaskNumber = ref('')
 const acknowledged = ref(false)
+const sharedDecisionOpen = ref(false)
+const selectedSharedIds = ref<Array<string | number>>([])
 let closed = false
 onUnmounted(() => { closed = true })
-const readyCount = computed(() => plan.value?.items.filter(item => item.status === 'CHECKED').length || 0)
+function sharedWithOtherTask(item: RedemptionTaskDeletionView['items'][number]) { return item.sharedTasks.some(task => task !== props.taskNumber) }
+const readyCount = computed(() => plan.value?.items.filter(item => item.status === 'CHECKED' && (plan.value?.sharedReview || !sharedWithOtherTask(item))).length || 0)
+const sharedSkippedItems = computed(() => plan.value?.items.filter(item => item.status === 'SHARED_SKIPPED' || item.status === 'CHECKED' && !plan.value?.sharedReview && sharedWithOtherTask(item)) || [])
+const sharedSkippedCount = computed(() => sharedSkippedItems.value.length)
+const canChooseShared = computed(() => plan.value && ['CHECKED', 'PAUSED', 'FINISHED', 'STOPPED'].includes(plan.value.status) && !readyCount.value && !working.value)
 const presentCount = computed(() => plan.value?.items.filter(item => item.status !== 'DELETED' && item.plan?.observation?.state === 'PRESENT').length || 0)
-const unexecutedCount = computed(() => plan.value?.items.filter(item => ['WAITING', 'CHECKED', 'BLOCKED', 'SKIPPED'].includes(item.status)).length || 0)
+const unexecutedCount = computed(() => plan.value?.items.filter(item => ['WAITING', 'CHECKED', 'BLOCKED', 'SKIPPED', 'SHARED_SKIPPED'].includes(item.status)).length || 0)
 const excludedCount = computed(() => totalCount.value - readyCount.value)
 const keptCount = computed(() => plan.value?.items.filter(item => item.status === 'KEPT').length || 0)
 const deletedCount = computed(() => plan.value?.items.filter(item => item.status === 'DELETED').length || 0)
@@ -30,11 +36,12 @@ const stageTitle = computed(() => {
   if (plan.value.status === 'CHECKING') return `删除前预检中（${checkedCount.value}/${totalCount.value}），尚未开始删除`
   if (plan.value.status === 'CHECKED') {
     if (readyCount.value) return '预检结束，等待你确认删除'
+    if (sharedSkippedCount.value) return '预检结束，共享配置已默认跳过'
     return deletedCount.value ? '预检结束，本轮没有可继续删除的配置' : '预检未通过，尚未开始删除'
   }
   if (plan.value.status === 'RUNNING') return working.value || plan.value.busy ? '正在执行已确认的删除' : '删除已确认，等待继续处理'
   if (plan.value.status === 'PAUSED') return '删除已暂停，请先核对结果'
-  if (plan.value.status === 'FINISHED') return deletedCount.value === totalCount.value ? '全部配置已确认删除或不存在' : '本轮可执行项已处理，其他项未删除'
+  if (plan.value.status === 'FINISHED') return sharedSkippedCount.value ? '本轮处理结束，共享配置未删除' : deletedCount.value === totalCount.value ? '全部配置已确认删除或不存在' : '本轮可执行项已处理，其他项未删除'
   return '本轮预检已结束，请重新预检'
 })
 const progressPercent = computed(() => Math.round((plan.value?.status === 'CHECKING' ? checkedCount.value : deletedCount.value) / (totalCount.value || 1) * 100))
@@ -42,7 +49,7 @@ const permissionBlocked = computed(() => plan.value?.items.some(item => item.sta
 const otherTasks = computed(() => [...new Set(plan.value?.items.flatMap(item => item.sharedTasks) || [])].filter(id => id !== props.taskNumber))
 const canConfirm = computed(() => plan.value?.status === 'CHECKED' && readyCount.value > 0 && acknowledged.value && enteredTaskNumber.value.trim() === props.taskNumber && !working.value)
 function statusLabel(status: string) {
-  return ({ WAITING: '等待核验', CHECKED: '未执行 · 预检通过', SKIPPED: '未创建配置', BLOCKED: '检查未通过，未删除', UNKNOWN: '请求已提交或可能已提交 · 暂不重发', KEPT: '已核验并明确保留', DELETED: '已删除 / 已不存在' } as Record<string, string>)[status] || status
+  return ({ WAITING: '等待核验', CHECKED: '未执行 · 预检通过', SHARED_SKIPPED: '共享配置 · 默认不删除', SKIPPED: '未创建配置', BLOCKED: '检查未通过，未删除', UNKNOWN: '请求已提交或可能已提交 · 暂不重发', KEPT: '已核验并明确保留', DELETED: '已删除 / 已不存在' } as Record<string, string>)[status] || status
 }
 function existenceLabel(item: RedemptionTaskDeletionView['items'][number]) {
   if (item.status === 'DELETED') return '已确认不存在'
@@ -57,10 +64,29 @@ async function prepareRemaining() {
   if (!plan.value || working.value) return
   await run(async () => {
     enteredTaskNumber.value = ''; acknowledged.value = false
+    sharedDecisionOpen.value = false; selectedSharedIds.value = []
     // Reconcile is read-only, including a lost response. No DELETE is sent by this action.
     plan.value = await api.redemption.reconcileTaskDeletion(plan.value!)
     if (closed) return
     plan.value = await api.redemption.previewTaskDeletion(props.taskId, undefined, plan.value!.id)
+    if (plan.value.status === 'CHECKING') await advance()
+  })
+}
+function updateSharedSelection(items: RedemptionTaskDeletionView['items']) {
+  const allowed = new Set(sharedSkippedItems.value.map(item => String(item.issueId)))
+  selectedSharedIds.value = items.filter(item => allowed.has(String(item.issueId))).map(item => item.issueId)
+}
+function toggleSharedDecision() {
+  sharedDecisionOpen.value = !sharedDecisionOpen.value
+  selectedSharedIds.value = []
+}
+async function prepareSelectedShared() {
+  if (!plan.value || !canChooseShared.value || !selectedSharedIds.value.length) return
+  const ids = [...selectedSharedIds.value]
+  await run(async () => {
+    acknowledged.value = false; enteredTaskNumber.value = ''
+    plan.value = await api.redemption.previewSharedTaskDeletion(plan.value!, ids)
+    sharedDecisionOpen.value = false; selectedSharedIds.value = []
     if (plan.value.status === 'CHECKING') await advance()
   })
 }
@@ -127,9 +153,9 @@ onMounted(async () => {
   <component :is="embedded ? 'section' : 'el-dialog'" :class="{ 'embedded-deletion': embedded }" :model-value="true" :title="`批量删除 · 任务 ${taskNumber}`" width="min(1120px, calc(100vw - 32px))" :close-on-click-modal="false" @close="emit('close')">
     <h3 v-if="embedded">删除进度与结果</h3>
     <el-empty v-if="!plan && !working && !error && readOnlyOpen" description="该任务还没有批量删除记录；可在配置列表勾选后删除，或选择删除整任务配置。" :image-size="64" />
-    <p class="scope-note">范围：{{ plan?.selectedOnly || issueIds ? '仅本次选择的配置' : '该任务全部盘口、全部日期和档位的配置' }}，共享配置只处理一次。本地历史记录保留。</p>
+    <p class="scope-note">范围：{{ plan?.selectedOnly || issueIds ? '仅本次选择的配置' : '该任务全部盘口、全部日期和档位的配置' }}。共享配置默认跳过，最后由你单独决定。本地历史记录保留。</p>
     <el-alert type="warning" :closable="false" show-icon title="永久删除远端配置后，本系统将阻止相关任务继续发布、下载及自动重建。已发布兑换码是否立即失效尚未验证。" />
-    <el-alert v-if="otherTasks.length" class="section-gap" type="error" :closable="false" show-icon :title="`同时影响其他共享任务：${otherTasks.join('、')}`" />
+    <el-alert v-if="otherTasks.length" class="section-gap" :type="plan?.sharedReview ? 'warning' : 'info'" :closable="false" show-icon :title="plan?.sharedReview ? `本次单独选择了共享配置，确认删除将同时影响任务：${otherTasks.join('、')}` : `共享配置默认不删除，未纳入普通确认；涉及其他任务：${otherTasks.join('、')}`" />
     <el-alert v-if="error" class="section-gap" type="error" :closable="false" :title="error" />
     <div class="summary section-gap" aria-live="polite">
       <strong>{{ stageTitle }}</strong>
@@ -140,6 +166,7 @@ onMounted(async () => {
     <div v-if="plan" class="result-counts section-gap" aria-live="polite">
       <span>已删除 / 已确认不存在 <strong>{{ deletedCount }}</strong></span>
       <span v-if="keptCount">已明确保留 <strong>{{ keptCount }}</strong></span>
+      <span v-if="sharedSkippedCount">共享跳过 / 默认不删除 <strong>{{ sharedSkippedCount }}</strong></span>
       <span>仍存在（上次核对） <strong>{{ presentCount }}</strong></span>
       <span>未执行 <strong>{{ unexecutedCount }}</strong></span>
       <span>预检受阻 <strong>{{ blockedCount }}</strong></span>
@@ -164,9 +191,24 @@ onMounted(async () => {
       <el-table-column label="远端存在性 / 核对时间" min-width="185"><template #default="{ row }"><strong>{{ existenceLabel(row) }}</strong><div>{{ checkedTime(row.plan?.observation?.checkedAt) }}</div><div v-if="row.plan?.observation">{{ row.plan.observation.message }}</div></template></el-table-column>
       <el-table-column label="执行状态 / 说明" min-width="240"><template #default="{ row }"><strong>{{ statusLabel(row.status) }}</strong><div>{{ row.message }}</div><el-button v-if="row.status === 'UNKNOWN'" link type="primary" :disabled="working" @click="keepConfiguration(row.issueId, row.sharedTasks)">核验并明确保留</el-button></template></el-table-column>
     </el-table>
+    <section v-if="sharedSkippedCount" class="shared-decision section-gap">
+      <div class="summary"><h4>共享配置（{{ sharedSkippedCount }} 项，默认不删除）</h4><el-button :disabled="!canChooseShared" @click="toggleSharedDecision">{{ sharedDecisionOpen ? '收起，保留共享配置' : '单独选择共享配置' }}</el-button></div>
+      <p class="scope-note">这些配置也被其他任务使用，已自动跳过。{{ readyCount ? '先完成本轮非共享项，再决定是否处理共享配置。' : '保持当前状态即可保留；需要删除时，请主动选择具体项，再单独预检和确认。' }}</p>
+      <template v-if="sharedDecisionOpen">
+        <el-table :data="sharedSkippedItems" row-key="issueId" max-height="320" @selection-change="updateSharedSelection">
+          <el-table-column type="selection" width="44" :selectable="() => Boolean(canChooseShared)" />
+          <el-table-column label="盘口 / 兑换日" min-width="150"><template #default="{ row }">{{ row.plan?.parameters.marketName || '—' }}<br>{{ row.plan?.parameters.claimDate || '—' }}</template></el-table-column>
+          <el-table-column prop="configurationId" label="配置 ID" width="100" />
+          <el-table-column label="兑换码" min-width="160"><template #default="{ row }">{{ row.plan?.remote.giftCode || row.plan?.parameters.code || '—' }}</template></el-table-column>
+          <el-table-column label="其他受影响任务" min-width="180"><template #default="{ row }">{{ row.sharedTasks.filter((task: string) => task !== taskNumber).join('、') }}</template></el-table-column>
+        </el-table>
+        <div class="shared-selection-actions"><span>已选 {{ selectedSharedIds.length }} 项，未勾选的继续保留</span><el-button type="warning" :disabled="!canChooseShared || !selectedSharedIds.length" @click="prepareSelectedShared">单独预检所选共享配置（{{ selectedSharedIds.length }}）</el-button></div>
+      </template>
+    </section>
+    <el-alert v-if="plan?.sharedReview" class="section-gap" type="warning" :closable="false" show-icon title="当前仅预检你主动选择的共享配置；还需在下方确认共享影响并输入任务编号，才会提交删除。" />
     <div v-if="plan?.status === 'CHECKED' && readyCount" class="confirmation section-gap">
-      <p class="scope-note">本次仅处理通过预检的 {{ readyCount }} 项；排除 {{ excludedCount }} 项（已删除、明确保留、结果不明或预检受阻）。上表清单及共享影响均属于本次确认范围。</p>
-      <el-checkbox v-model="acknowledged">已核对剩余 {{ readyCount }} 项及共享任务影响，同意排除其他 {{ excludedCount }} 项并继续删除</el-checkbox>
+      <p class="scope-note">本次仅处理通过预检的 {{ readyCount }} 项；排除 {{ excludedCount }} 项（共享跳过、已删除、明确保留、结果不明或预检受阻）。</p>
+      <el-checkbox v-model="acknowledged">{{ plan.sharedReview ? `已核对所选 ${readyCount} 项共享配置及其他任务影响，确认单独永久删除` : `已核对本次 ${readyCount} 项非共享配置，确认删除；共享项继续保留` }}</el-checkbox>
       <el-input v-model="enteredTaskNumber" :placeholder="`请输入任务编号 ${taskNumber}`" aria-label="输入任务编号确认批量删除" :disabled="working" />
     </div>
     <p v-if="executionStage" class="scope-note section-gap">关闭窗口会停止提交后续删除；当前已提交的请求仍会完成核验。再次打开可查看进度。结果不明时只读核对，不重复删除。</p>
@@ -178,7 +220,7 @@ onMounted(async () => {
 
       <el-button v-if="plan && ['CHECKED', 'PAUSED', 'RUNNING', 'FINISHED', 'STOPPED'].includes(plan.status)" :disabled="working" @click="prepareRemaining">核对并预检剩余项</el-button>
       <el-button v-if="plan?.status === 'CHECKING' && !plan.busy" :disabled="working" @click="resume">继续预检</el-button>
-      <el-button v-if="plan?.status === 'CHECKED' && readyCount" type="danger" :disabled="!canConfirm" :loading="working" @click="confirm">确认永久删除 {{ readyCount }} 个配置</el-button>
+      <el-button v-if="plan?.status === 'CHECKED' && readyCount" type="danger" :disabled="!canConfirm" :loading="working" @click="confirm">确认永久删除 {{ readyCount }} 个{{ plan.sharedReview ? '共享' : '' }}配置</el-button>
     </div>
   </component>
 </template>
@@ -186,6 +228,9 @@ onMounted(async () => {
 <style scoped>
 .embedded-deletion { padding: 20px; border: 1px solid var(--el-border-color); border-radius: 8px; background: var(--el-bg-color); }
 .embedded-deletion h3 { margin: 0 0 16px; font-size: 16px; }
+.shared-decision { padding: 16px; border: 1px solid var(--el-border-color); border-radius: 8px; }
+.shared-decision h4 { margin: 0; font-size: 14px; }
+.shared-selection-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; color: var(--el-text-color-secondary); }
 .deletion-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
 .deletion-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .embedded-deletion .deletion-actions { position: sticky; bottom: 0; z-index: 2; padding: 12px 0; border-top: 1px solid var(--el-border-color); background: var(--el-bg-color); }
@@ -198,5 +243,9 @@ onMounted(async () => {
 .confirmation { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .confirmation .el-input { max-width: 320px; }
 .confirmation .el-checkbox { height: auto; max-width: 100%; align-items: flex-start; white-space: normal; }
-.confirmation :deep(.el-checkbox__label) { min-width: 0; white-space: normal; }
+.confirmation :deep(.el-checkbox__label) { min-width: 0; white-space: normal; line-height: 1.5; }
+.confirmation :deep(.el-checkbox__input) { margin-top: 3px; }
+@media (max-width: 600px) {
+  .embedded-deletion .deletion-actions { position: static; }
+}
 </style>

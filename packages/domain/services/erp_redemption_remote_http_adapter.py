@@ -62,11 +62,20 @@ MAX_EXPORT_BYTES = 16 * 1024 * 1024
 
 class ErpRedemptionRemoteHttpError(ValueError):
     def __init__(
-        self, message: str, *, fallback_allowed: bool = False, retryable: bool = False
+        self,
+        message: str,
+        *,
+        fallback_allowed: bool = False,
+        retryable: bool = False,
+        reason_code: str | None = None,
+        http_status: int | None = None,
     ) -> None:
         super().__init__(message)
         self.fallback_allowed = fallback_allowed
         self.retryable = retryable
+        self.reason_code = reason_code
+        self.http_status = http_status
+        self.deletion_stage: str | None = None
 
 
 class ErpRedemptionRemoteReviewPending(ErpRedemptionRemoteHttpError):
@@ -168,6 +177,7 @@ def _success_payload(response: httpx.Response) -> object:
         if payload.get("success") is False or (code is not None and str(code) not in {"0", "200"}):
             raise ErpRedemptionRemoteHttpError(
                 _clean(payload.get("message")) or "远端管理后台请求失败。",
+                reason_code="REMOTE_BUSINESS_REJECTED",
                 fallback_allowed=str(code).upper()
                 in {
                     "401",
@@ -380,7 +390,8 @@ class RajAdminGiftCodeAdapter(ErpRedemptionRemoteAdapter):
             )
         except httpx.HTTPError as exc:
             raise ErpRedemptionRemoteHttpError(
-                "无法连接远端管理后台。", fallback_allowed=True, retryable=True
+                "无法连接远端管理后台。", fallback_allowed=True, retryable=True,
+                reason_code="REMOTE_TRANSPORT_ERROR",
             ) from exc
         if response_requires_relogin(response) and allow_relogin:
             await self._login(force=True)
@@ -401,6 +412,7 @@ class RajAdminGiftCodeAdapter(ErpRedemptionRemoteAdapter):
         if response.status_code >= 400:
             raise ErpRedemptionRemoteHttpError(
                 f"远端管理后台返回 HTTP {response.status_code}。",
+                reason_code="REMOTE_HTTP_ERROR", http_status=response.status_code,
                 fallback_allowed=response.status_code in {401, 403, 419, 440, 429}
                 or response.status_code >= 500,
                 retryable=response.status_code == 429 or response.status_code >= 500,
@@ -844,27 +856,58 @@ class RajAdminGiftCodeAdapter(ErpRedemptionRemoteAdapter):
             "status": str(facts["status"]),
         }
 
+    async def require_delete_permission(self, *, grant) -> None:
+        """Use the native backend's permission directory, not the local capability flag."""
+        self._assert_read_grant(grant, "CHECK")
+        response, _ = await self._request("GET", "/api/system/getInfo")
+        codes = _nested(response, "data.codes")
+        if not isinstance(codes, list) or not all(isinstance(code, str) for code in codes):
+            raise ErpRedemptionRemoteHttpError(
+                "未能读取远端账号的操作权限，未通过删除预检；请检查远端权限目录。",
+                reason_code="REMOTE_DELETE_PERMISSION_UNAVAILABLE",
+            )
+        if "common:giftCodeConfig:realDelete" not in codes and "*" not in codes:
+            raise ErpRedemptionRemoteHttpError(
+                "远端账号缺少兑换码配置“真删除”权限（common:giftCodeConfig:realDelete）。"
+                "请由远端管理员授权；本系统的删除开关不能替代远端权限。",
+                reason_code="REMOTE_DELETE_PERMISSION_MISSING",
+            )
+
     async def delete_configuration(self, *, grant, read_grant, payload) -> dict:
         self._assert_grant(grant, "DELETE")
         if not payload.execution_confirmed or not payload.expected_fingerprint:
             raise ErpRedemptionRemoteHttpError("请先核对配置并明确确认永久删除。")
-        before = await self.inspect_deletion(
-            grant=read_grant, configuration_id=payload.remote_configuration_id
-        )
-        if before["state"] != "PRESENT" or before["fingerprint"] != payload.expected_fingerprint:
-            raise ErpRedemptionRemoteHttpError("远端配置已变化，请重新核验确认；未提交删除。")
+        try:
+            await self.require_delete_permission(grant=read_grant)
+            before = await self.inspect_deletion(
+                grant=read_grant, configuration_id=payload.remote_configuration_id
+            )
+            if (
+                before["state"] != "PRESENT"
+                or before["fingerprint"] != payload.expected_fingerprint
+            ):
+                raise ErpRedemptionRemoteHttpError("远端配置已变化，请重新核验确认；未提交删除。")
+        except ErpRedemptionRemoteHttpError as exc:
+            exc.deletion_stage = "PRE_DELETE_CHECK"
+            raise
         # No relogin/replay on destructive writes. Unknown outcomes are reconciled read-only.
-        await self._request(
-            "DELETE",
-            "/api/common/giftCodeConfig/realDelete",
-            json={"ids": [int(payload.remote_configuration_id)]},
-            allow_relogin=False,
-        )
-        after = await self.inspect_deletion(
-            grant=read_grant, configuration_id=payload.remote_configuration_id
-        )
-        if after["state"] != "ABSENT":
-            raise ErpRedemptionRemoteHttpError("删除后仍能读到配置，结果待核对；禁止重复提交。")
+        try:
+            await self._request(
+                "DELETE", "/api/common/giftCodeConfig/realDelete",
+                json={"ids": [int(payload.remote_configuration_id)]}, allow_relogin=False,
+            )
+        except ErpRedemptionRemoteHttpError as exc:
+            exc.deletion_stage = "DELETE_REQUEST"
+            raise
+        try:
+            after = await self.inspect_deletion(
+                grant=read_grant, configuration_id=payload.remote_configuration_id
+            )
+            if after["state"] != "ABSENT":
+                raise ErpRedemptionRemoteHttpError("删除后仍能读到配置，结果待核对；禁止重复提交。")
+        except ErpRedemptionRemoteHttpError as exc:
+            exc.deletion_stage = "POST_DELETE_READBACK"
+            raise
         return after
 
     async def update_reward_policy(

@@ -26,20 +26,40 @@ public class RedemptionTaskDeletionService {
  private final ObjectMapper mapper;
  private final AuditService audit;
  private final RedemptionRemoteDirectory directory;
- public record Scope(Long issueId,Long ownerId,Long marketId,String configurationId,Boolean selected){
-  Scope(Long issueId,Long ownerId,Long marketId,String configurationId){this(issueId,ownerId,marketId,configurationId,null);}
+ public record Scope(Long issueId,Long ownerId,Long marketId,String configurationId,Boolean selected,Boolean sharedApproved){
+  Scope(Long issueId,Long ownerId,Long marketId,String configurationId){this(issueId,ownerId,marketId,configurationId,null,null);}
+  Scope(Long issueId,Long ownerId,Long marketId,String configurationId,Boolean selected){this(issueId,ownerId,marketId,configurationId,selected,null);}
  }
  public record Preview(@jakarta.validation.constraints.Size(max=5000) List<@jakarta.validation.constraints.NotNull Long> issueIds, Long resumeJobId){}
+ public record SharedPreview(@jakarta.validation.constraints.NotNull Long rowVersion,
+     @jakarta.validation.constraints.NotEmpty @jakarta.validation.constraints.Size(max=5000) List<@jakarta.validation.constraints.NotNull Long> issueIds){}
  public record Item(Long issueId,String configurationId,String status,String message,
                     RedemptionDeletionService.View plan,List<String> sharedTasks){}
- public record View(Long id,Long rowVersion,Long taskId,String taskNumber,String status,boolean busy,List<Item> items,boolean selectedOnly){}
- public record Confirm(Long rowVersion,boolean confirmed,String taskNumber){}
- private record Work(Long jobId,int index,Item item,boolean checking){}
+ public record View(Long id,Long rowVersion,Long taskId,String taskNumber,String status,boolean busy,List<Item> items,boolean selectedOnly,boolean sharedReview){}
+ public record Confirm(Long rowVersion,boolean confirmed,String taskNumber,Boolean sharedConfirmed){}
+ private record Work(Long jobId,int index,Item item,boolean checking,boolean sharedApproved){}
  private TransactionTemplate tx(){return new TransactionTemplate(tm);}
 
  public View latest(Long taskId){return tx().execute(s->{task(taskId);return jobs.findFirstByTaskIdOrderByIdDesc(taskId).map(this::view).orElse(null);});}
  public View preview(Long taskId){return preview(taskId,null);}
- public View preview(Long taskId,Preview request){return tx().execute(s->{
+ public View preview(Long taskId,Preview request){return preview(taskId,request,Set.of());}
+ /** A separate user selection can opt in only to shared items excluded by the latest preview. */
+ public View previewShared(Long taskId,Long jobId,SharedPreview request){return tx().execute(s->{
+  var previous=locked(taskId,jobId);
+  if(request==null || request.issueIds()==null || request.issueIds().isEmpty() || request.issueIds().contains(null))
+   throw ApiException.badRequest("SHARED_DELETE_SELECTION_REQUIRED","请主动选择需要单独处理的共享配置，默认不删除");
+  if(previous.isBusy() || !Set.of("CHECKED","PAUSED","FINISHED").contains(previous.getStatus())
+      || !Objects.equals(previous.getRowVersion(),request.rowVersion()) || !unchanged(previous)
+      || !jobs.findFirstByTaskIdOrderByIdDesc(taskId).orElseThrow().getId().equals(jobId))throw changed();
+  var entries=effectiveItems(previous);
+  if(entries.stream().anyMatch(i->"CHECKED".equals(i.status())))
+   throw ApiException.conflict("NON_SHARED_DELETE_PENDING","请先处理本轮非共享项，再单独决定共享配置");
+  var ids=new HashSet<>(request.issueIds());
+  var excluded=entries.stream().filter(i->"SHARED_SKIPPED".equals(i.status())).map(Item::issueId).toList();
+  if(!excluded.containsAll(ids))throw ApiException.badRequest("SHARED_DELETE_SELECTION_INVALID","只能选择本轮默认跳过的共享配置；不能加入其他项或旧的未知请求");
+  return preview(taskId,new Preview(request.issueIds(),null),ids);
+ });}
+ private View preview(Long taskId,Preview request,Set<Long> sharedApprovals){return tx().execute(s->{
   em.refresh(task(taskId),LockModeType.PESSIMISTIC_WRITE);
   var previous=jobs.findFirstByTaskIdOrderByIdDesc(taskId).orElse(null);
   List<Long> selected=request==null?null:request.issueIds();
@@ -55,6 +75,7 @@ public class RedemptionTaskDeletionService {
     throw ApiException.badRequest("TASK_DELETE_SELECTION_INVALID","请选择当前任务中的配置；不能删除其他任务或空清单");
    scope=scope.stream().map(i->new Scope(i.issueId(),i.ownerId(),i.marketId(),i.configurationId(),ids.contains(i.issueId()))).toList();
   }
+  if(!sharedApprovals.isEmpty())scope=scope.stream().map(i->new Scope(i.issueId(),i.ownerId(),i.marketId(),i.configurationId(),i.selected(),sharedApprovals.contains(i.issueId())?true:null)).toList();
   if(previous!=null && (previous.isBusy() || Set.of("CHECKING","RUNNING").contains(previous.getStatus()))){
    if(!frozen(previous).equals(scope))throw ApiException.conflict("TASK_DELETE_RUNNING","已有删除预检或执行正在处理中，请先查看原进度");
    if(previous.isBusy() || "CHECKING".equals(previous.getStatus()))return view(previous);
@@ -81,9 +102,14 @@ public class RedemptionTaskDeletionService {
    throw ApiException.badRequest("TASK_DELETE_CONFIRMATION_REQUIRED","请输入任务编号，确认删除本次通过预检的剩余配置及共享影响");
   if(!"CHECKED".equals(job.getStatus()) || job.isBusy() || !Objects.equals(request.rowVersion(),job.getRowVersion())
       || job.getUpdatedAt().isBefore(Instant.now().minusSeconds(300)) || !unchanged(job)) throw changed();
-  if(items(job).stream().noneMatch(i->"CHECKED".equals(i.status()))) throw changed();
+  var entries=effectiveItems(job);
+  if(entries.stream().noneMatch(i->"CHECKED".equals(i.status()))) throw changed();
+  if(entries.stream().anyMatch(i->"CHECKED".equals(i.status()) && shared(i,taskId)) && !Boolean.TRUE.equals(request.sharedConfirmed()))
+   throw ApiException.badRequest("SHARED_DELETE_CONFIRMATION_REQUIRED","共享配置需要单独确认影响范围，普通确认不会删除共享项");
+  job.setItemsJson(json(entries));
   job.setStatus("RUNNING");jobs.saveAndFlush(job);
   audit.record("REDEMPTION_TASK_DELETE_CONFIRMED","REDEMPTION_TASK_DELETION",jobId.toString(),null,null,Map.of("taskId",taskId,"taskNumber",request.taskNumber(),
+      "sharedConfirmed",Boolean.TRUE.equals(request.sharedConfirmed()),
       "approvedItems",items(job).stream().filter(i->"CHECKED".equals(i.status())).map(i->Map.of("issueId",i.issueId(),"configurationId",i.configurationId(),"sharedTasks",i.sharedTasks())).toList(),
       "excludedItems",items(job).stream().filter(i->!"CHECKED".equals(i.status())).map(i->Map.of("issueId",i.issueId(),"status",i.status())).toList()));
   return view(job);
@@ -100,7 +126,7 @@ public class RedemptionTaskDeletionService {
    for(int n=0;n<entries.size();n++) if((checking?"WAITING":"CHECKED").equals(entries.get(n).status())) {index=n;break;}
    if(index<0){job.setStatus(checking?"CHECKED":completion(entries));jobs.saveAndFlush(job);return null;}
    job.setBusy(true);job.setUpdatedAt(Instant.now());jobs.saveAndFlush(job);
-   return new Work(jobId,index,entries.get(index),checking);
+   return new Work(jobId,index,entries.get(index),checking,sharedApproved(job,entries.get(index)));
   });
   if(work==null) return get(taskId,jobId);
   Item result;boolean pause=false;
@@ -110,6 +136,8 @@ public class RedemptionTaskDeletionService {
    if(!"CHECKED".equals(fresh.status())){
     result=item(work.item(),fresh,Set.of("DELETED","KEPT").contains(fresh.status())?fresh.status():"UNKNOWN",recoveryMessage(fresh));
     pause=!work.checking() && !Set.of("DELETED","KEPT").contains(fresh.status());
+   }else if(shared(item(work.item(),fresh,"CHECKED",""),taskId) && !work.sharedApproved()){
+    result=item(work.item(),fresh,"SHARED_SKIPPED","与其他任务共享，默认不删除；可在本轮结束后单独选择并确认");
    }else if(work.checking()){
     deletions.requirePermission(fresh);
     result=item(work.item(),fresh,"CHECKED","ABSENT".equals(fresh.remote().path("state").asText())?"已核验不存在；确认后登记主动删除，阻止重建":"可删除");
@@ -118,7 +146,7 @@ public class RedemptionTaskDeletionService {
     // Batch counters/versions change when a previous configuration is deleted. All target
     // parameters, issue versions, remote fingerprints and shared identities must still match.
     if(!sameApproval(work.item().plan(),fresh)) throw changed();
-    var deleted=deletions.confirm(work.item().issueId(),new RedemptionDeletionService.Confirm(fresh.id(),fresh.rowVersion(),true,fresh.configurationId()));
+    var deleted=deletions.confirm(work.item().issueId(),new RedemptionDeletionService.Confirm(fresh.id(),fresh.rowVersion(),true,fresh.configurationId(),work.sharedApproved()));
     result=item(work.item(),deleted,"DELETED","ABSENT".equals(fresh.remote().path("state").asText())?"远端原本已不存在，已登记主动删除":"已删除并核验");
    }
   }catch(RuntimeException error){
@@ -181,7 +209,7 @@ public class RedemptionTaskDeletionService {
   }
   return tx().execute(s->{var current=locked(taskId,jobId);
    if(!Objects.equals(current.getRowVersion(),job.rowVersion())) throw changed();
-   current.setBusy(false);current.setStatus("PAUSED");current.setItemsJson(json(refreshed));jobs.saveAndFlush(current);return view(current);});
+   current.setBusy(false);current.setStatus("PAUSED");current.setItemsJson(json(defaultSharedItems(current,refreshed)));jobs.saveAndFlush(current);return view(current);});
  }
  private String recoveryMessage(RedemptionDeletionService.View plan){
   return plan.observation()!=null?plan.observation().message():plan.message();
@@ -203,10 +231,20 @@ public class RedemptionTaskDeletionService {
   node.withArray("sharedBatches").forEach(b->((ObjectNode)b).remove("rowVersion"));return node;
  }
  private List<Scope> frozen(RedemptionTaskDeletion job){try{return mapper.readValue(job.getScopeJson(),mapper.getTypeFactory().constructCollectionType(List.class,Scope.class));}catch(java.io.IOException ex){throw changed();}}
+ private boolean shared(Item item,Long taskId){return item.sharedTasks().stream().anyMatch(t->!task(taskId).taskNumber().equals(t));}
+ private boolean sharedApproved(RedemptionTaskDeletion job,Item item){return frozen(job).stream().anyMatch(s->s.issueId().equals(item.issueId()) && Boolean.TRUE.equals(s.sharedApproved()));}
+ private List<Item> defaultSharedItems(RedemptionTaskDeletion job,List<Item> entries){
+  var approved=new HashSet<Long>();frozen(job).stream().filter(s->Boolean.TRUE.equals(s.sharedApproved())).forEach(s->approved.add(s.issueId()));
+  String taskNumber=task(job.getTaskId()).taskNumber();
+  return entries.stream().map(item->"CHECKED".equals(item.status()) && !approved.contains(item.issueId()) && item.sharedTasks().stream().anyMatch(t->!taskNumber.equals(t))
+      ?new Item(item.issueId(),item.configurationId(),"SHARED_SKIPPED","与其他任务共享，默认不删除；可在本轮结束后单独选择并确认",item.plan(),item.sharedTasks()):item).toList();
+ }
+ private List<Item> effectiveItems(RedemptionTaskDeletion job){return defaultSharedItems(job,items(job));}
  private boolean unchanged(RedemptionTaskDeletion job){
-  var saved=frozen(job);var selection=new HashMap<Long,Boolean>();
+  var saved=frozen(job);var selection=new HashMap<Long,Boolean>();var approvals=new HashMap<Long,Boolean>();
   saved.forEach(i->selection.put(i.issueId(),i.selected()));
-  var current=scope(job.getTaskId()).stream().map(i->new Scope(i.issueId(),i.ownerId(),i.marketId(),i.configurationId(),selection.get(i.issueId()))).toList();
+  saved.forEach(i->approvals.put(i.issueId(),i.sharedApproved()));
+  var current=scope(job.getTaskId()).stream().map(i->new Scope(i.issueId(),i.ownerId(),i.marketId(),i.configurationId(),selection.get(i.issueId()),approvals.get(i.issueId()))).toList();
   return saved.equals(current);
  }
  private List<Scope> scope(Long taskId){
@@ -218,7 +256,7 @@ public class RedemptionTaskDeletionService {
  private RedemptionTaskDeletion require(Long taskId,Long id){var job=jobs.findById(id).orElseThrow(RedemptionTaskDeletionService::changed);if(!job.getTaskId().equals(taskId))throw changed();return job;}
  private RedemptionTaskDeletion locked(Long taskId,Long id){em.refresh(task(taskId),LockModeType.PESSIMISTIC_WRITE);var j=require(taskId,id);em.refresh(j,LockModeType.PESSIMISTIC_WRITE);return j;}
  private List<Item> items(RedemptionTaskDeletion job){try{return mapper.readValue(job.getItemsJson(),mapper.getTypeFactory().constructCollectionType(List.class,Item.class));}catch(java.io.IOException ex){throw changed();}}
- private View view(RedemptionTaskDeletion job){return new View(job.getId(),job.getRowVersion(),job.getTaskId(),task(job.getTaskId()).taskNumber(),job.getStatus(),job.isBusy(),items(job),frozen(job).stream().anyMatch(i->Boolean.FALSE.equals(i.selected())));}
+ private View view(RedemptionTaskDeletion job){return new View(job.getId(),job.getRowVersion(),job.getTaskId(),task(job.getTaskId()).taskNumber(),job.getStatus(),job.isBusy(),effectiveItems(job),frozen(job).stream().anyMatch(i->Boolean.FALSE.equals(i.selected())),frozen(job).stream().anyMatch(i->Boolean.TRUE.equals(i.sharedApproved())));}
  private String json(Object value){try{return mapper.writeValueAsString(value);}catch(java.io.IOException ex){throw changed();}}
  private static ApiException changed(){return ApiException.conflict("TASK_DELETE_STATE_CHANGED","任务配置、共享范围或删除确认已变化，请重新预览确认");}
 }
