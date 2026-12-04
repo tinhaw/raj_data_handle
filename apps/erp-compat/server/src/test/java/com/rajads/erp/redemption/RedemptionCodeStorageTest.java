@@ -34,15 +34,16 @@ class RedemptionCodeStorageTest {
     @Test
     void refusesACodeAlreadyOwnedByAnotherGroup() {
         var entityManager = mock(EntityManager.class, RETURNS_DEEP_STUBS);
-        var other=new RedemptionCodeIssue();other.setId(2L);
-        when(entityManager.createQuery(anyString(), eq(RedemptionCodeIssue.class))
+        when(entityManager.unwrap(org.hibernate.Session.class)).thenReturn(mock(org.hibernate.Session.class));
+        var other = new RedemptionCodeStorage.InventoryMatch(2L, null, "taken");
+        when(entityManager.createQuery(anyString(), eq(RedemptionCodeStorage.InventoryMatch.class))
                 .setParameter("codes", List.of("taken"))
                 .setParameter("id", 1L).setParameter("market", 0L).getResultList()).thenReturn(List.of(other));
         var issue = new RedemptionCodeIssue();
         issue.setId(1L);
         assertThatThrownBy(() -> new RedemptionCodeStorage(entityManager)
                 .store(issue, new RedemptionCodeBatch(), List.of("TAKEN")))
-                .isInstanceOf(ApiException.class).hasMessageContaining("其他任务");
+                .isInstanceOf(ApiException.class).hasMessageContaining("已有同码库存");
         assertThat(issue.getCodes()).isEmpty();
     }
 }

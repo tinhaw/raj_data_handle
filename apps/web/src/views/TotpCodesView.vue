@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { CopyDocument, Delete, Edit, Key, Plus, Refresh, Search } from '@element-plus/icons-vue'
+import { CopyDocument, Delete, Edit, Key, Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 
 import { apiErrorMessage } from '../api/client'
 import {
@@ -11,6 +11,7 @@ import {
   updateTotpAccount,
 } from '../api/totpCodes'
 import type { TotpCodeItem, TotpCodeList } from '../types'
+import { readTotpQrImage } from '../totpQrImage'
 
 const loading = ref(false)
 const saving = ref(false)
@@ -20,6 +21,11 @@ const search = ref('')
 const clientNow = ref(Date.now())
 const serverOffsetMs = ref(0)
 const dialogVisible = ref(false)
+const imageInput = ref<HTMLInputElement | null>(null)
+const readingImage = ref(false)
+let imageRequest = 0
+let suggestedName = ''
+let suggestedAccount = ''
 const editingAccountId = ref<string | null>(null)
 const form = reactive({
   displayName: '',
@@ -91,7 +97,51 @@ function editAccount(item: TotpCodeItem): void {
   dialogVisible.value = true
 }
 
+function resetImageImport(): void {
+  imageRequest++
+  readingImage.value = false
+  suggestedName = ''
+  suggestedAccount = ''
+  form.totpSecret = ''
+}
+
+watch(dialogVisible, (visible) => {
+  if (!visible) resetImageImport()
+}, { flush: 'sync' })
+
+async function importImage(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || saving.value) return
+  const request = ++imageRequest
+  readingImage.value = true
+  try {
+    const imported = await readTotpQrImage(file)
+    if (request !== imageRequest) return
+    form.totpSecret = imported.secret
+    if (!editingAccountId.value) {
+      if (!form.displayName.trim() || form.displayName === suggestedName) {
+        form.displayName = imported.displayName.slice(0, 120)
+      }
+      if (!form.accountName.trim() || form.accountName === suggestedAccount) {
+        form.accountName = imported.accountName.slice(0, 200)
+      }
+      suggestedName = imported.displayName.slice(0, 120)
+      suggestedAccount = imported.accountName.slice(0, 200)
+    }
+    ElMessage.success('已识别密钥，请核对账号后保存。')
+  } catch (error) {
+    if (request === imageRequest) {
+      ElMessage.error(error instanceof Error ? error.message : '二维码图片识别失败。')
+    }
+  } finally {
+    if (request === imageRequest) readingImage.value = false
+  }
+}
+
 async function saveAccount(): Promise<void> {
+  if (readingImage.value || saving.value) return
   if (!form.displayName.trim() || !form.accountName.trim()) {
     ElMessage.warning('请填写显示名称和账号标识。')
     return
@@ -184,7 +234,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (clockTimer) window.clearInterval(clockTimer)
   snapshot.value = null
-  form.totpSecret = ''
+  resetImageImport()
 })
 </script>
 
@@ -333,7 +383,6 @@ onBeforeUnmount(() => {
       :title="editingAccountId ? '编辑 TOTP 账号' : '添加 TOTP 账号'"
       width="min(520px, 92vw)"
       destroy-on-close
-      @closed="form.totpSecret = ''"
     >
       <el-form label-position="top">
         <el-form-item label="显示名称" required>
@@ -348,13 +397,29 @@ onBeforeUnmount(() => {
         >
           <el-input
             v-model="form.totpSecret"
+            :disabled="readingImage || saving"
             type="password"
             show-password
             maxlength="2000"
             autocomplete="new-password"
             :placeholder="editingAccountId ? '留空则保留原密钥' : 'Base32 Secret 或 otpauth:// URI'"
           />
-          <span class="form-help">保存后密钥不会再次显示。</span>
+          <div class="image-import">
+            <input
+              ref="imageInput"
+              type="file"
+              hidden
+              accept="image/png,image/jpeg,image/webp"
+              @change="importImage"
+            />
+            <el-button
+              :icon="Upload"
+              :loading="readingImage"
+              :disabled="saving"
+              @click="imageInput?.click()"
+            >从二维码图片导入</el-button>
+            <span class="form-help">图片仅在本机识别，支持 PNG、JPG、WebP（最大 10 MB）。</span>
+          </div>
         </el-form-item>
         <el-form-item label="启用">
           <el-switch v-model="form.enabled" />
@@ -362,7 +427,7 @@ onBeforeUnmount(() => {
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveAccount">保存</el-button>
+        <el-button type="primary" :loading="saving" :disabled="readingImage" @click="saveAccount">保存</el-button>
       </template>
     </el-dialog>
   </div>
@@ -372,6 +437,14 @@ onBeforeUnmount(() => {
 .totp-page {
   max-width: 1240px;
   margin: 0 auto;
+}
+
+.image-import {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-top: 8px;
+  line-height: 1.5;
 }
 
 .totp-overview {

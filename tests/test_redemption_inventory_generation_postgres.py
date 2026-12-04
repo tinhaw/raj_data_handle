@@ -72,6 +72,7 @@ def recovery_pg():
             "20261112_0059_redemption_remote_deletion.py",
             "20261113_0060_redemption_code_naming.py",
             "20261113_0061_redemption_inventory_generations.py",
+            "20261129_0062_agent_configuration_inventory.py",
         ):
             with Operations.context(MigrationContext.configure(connection)):
                 migration(name).upgrade()
@@ -178,6 +179,7 @@ def test_shared_identity_is_only_changed_by_matching_journal_transaction(recover
 
 
 def test_http_generation_and_recovery_service_on_real_postgres(recovery_pg, tmp_path):
+    import shutil
     import subprocess
 
     engine, schema = recovery_pg
@@ -199,7 +201,7 @@ def test_http_generation_and_recovery_service_on_real_postgres(recovery_pg, tmp_
             )
     log = tmp_path / "java-postgres-recovery.log"
     args = [
-        "mvn",
+        shutil.which("mvn") or "mvn",
         "-q",
         "-f",
         str(ROOT / "apps/erp-compat/server/pom.xml"),

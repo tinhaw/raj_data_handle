@@ -20,7 +20,7 @@ public class RedemptionCodeStorage {
         return store(issue, batch, values, false);
     }
 
-    /** Only the verified native download path may admit another special-code generation. */
+    /** Only the verified native download path may admit the same code under a different remote configuration. */
     int storeDownloaded(RedemptionCodeIssue issue, RedemptionCodeBatch batch, List<String> values) {
         return store(issue, batch, values, true);
     }
@@ -46,25 +46,31 @@ public class RedemptionCodeStorage {
             }
             return 0;
         }
-        var conflicts = entityManager.createQuery(
-                "select distinct i from RedemptionCodeIssue i left join i.codes code "
-                        + "where i.remoteMarketId = :market and (lower(code.value) in :codes or lower(i.redemptionCode) in :codes) and i.id <> :id", RedemptionCodeIssue.class)
+        lockInventoryCodes(issue.getRemoteMarketId(), normalized);
+        var conflicts = entityManager.createQuery("""
+                select i.id, coalesce(i.inventoryConfigurationId,i.remoteConfigurationId), lower(c.value)
+                from RedemptionCodeIssue i join i.codes c
+                where i.remoteMarketId = :market and i.id <> :id and lower(c.value) in :codes
+                union
+                select i.id, coalesce(i.inventoryConfigurationId,i.remoteConfigurationId), lower(i.redemptionCode)
+                from RedemptionCodeIssue i
+                where i.remoteMarketId = :market and i.id <> :id and lower(i.redemptionCode) in :codes
+                union
+                select h.ownerIssueId, h.configurationId, lower(h.code) from RedemptionHistoricalCode h
+                where h.remoteMarketId = :market and h.ownerIssueId <> :id and lower(h.code) in :codes
+                """, InventoryMatch.class)
                 .setParameter("codes", normalized).setParameter("id", issue.getId())
                 .setParameter("market", issue.getRemoteMarketId()).getResultList();
-        var historicalConflicts = entityManager.createQuery(
-                "select h from RedemptionHistoricalCode h where h.remoteMarketId = :market and lower(h.code) in :codes and h.ownerIssueId <> :id", RedemptionHistoricalCode.class)
-                .setParameter("codes", normalized).setParameter("id", issue.getId()).setParameter("market", issue.getRemoteMarketId()).getResultList();
-        boolean separateGeneration = downloaded && expected == 1 && nativeId(issue.getRemoteConfigurationId())
-                && specialCodeMatches(issue, batch, codes.get(0));
-        for (var other : conflicts) {
-            String otherConfiguration = other.getInventoryConfigurationId() == null
-                    ? other.getRemoteConfigurationId() : other.getInventoryConfigurationId();
-            if (!separateGeneration || !differentSpecialGeneration(other, otherConfiguration, issue.getRemoteConfigurationId(), codes.get(0)))
-                throw collision();
-        }
-        for (var history : historicalConflicts) {
-            var other = entityManager.find(RedemptionCodeIssue.class, history.getOwnerIssueId());
-            if (!separateGeneration || !differentSpecialGeneration(other, history.getConfigurationId(), issue.getRemoteConfigurationId(), codes.get(0)))
+        for (var match : conflicts) {
+            String configuration = issue.getRemoteConfigurationId();
+            if (!downloaded || !nativeId(configuration) || !nativeId(match.configuration())
+                    || configuration.equals(match.configuration()) || issue.getRemoteMarketId() <= 0
+                    || (batch.getRedemptionType().usesSpecialCode() && expected != 1)
+                    || !eligibleCode(issue, batch, match.code())) throw collision();
+
+            var other = entityManager.find(RedemptionCodeIssue.class, match.owner());
+            if (other == null || other.getReusedFromIssue() != null || other.getBatchId() == null
+                    || !eligibleCode(other, entityManager.find(RedemptionCodeBatch.class, other.getBatchId()), match.code()))
                 throw collision();
         }
         // Bind the inventory to the exact configuration before Hibernate writes the head and collection.
@@ -73,14 +79,31 @@ public class RedemptionCodeStorage {
         issue.setCodes(codes);
         return codes.size();
     }
-    private boolean differentSpecialGeneration(RedemptionCodeIssue other, String oldConfiguration, String configuration, String code) {
-        if (other == null || other.getReusedFromIssue() != null || !nativeId(oldConfiguration)
-                || Objects.equals(oldConfiguration, configuration) || other.getBatchId() == null) return false;
-        return specialCodeMatches(other, entityManager.find(RedemptionCodeBatch.class, other.getBatchId()), code);
+    // Serialize the ownership check with other downloads and manual imports. The database
+    // triggers use the same locks; take them in code order before reading existing owners.
+    private void lockInventoryCodes(Long market, List<String> codes) {
+        entityManager.unwrap(org.hibernate.Session.class).doWork(connection -> {
+            if (!connection.getMetaData().getDatabaseProductName().equals("PostgreSQL")) return;
+            var values = connection.createArrayOf("text", codes.toArray(String[]::new));
+            try (var statement = connection.prepareStatement("""
+                    select pg_advisory_xact_lock(hashtextextended(? || ':' || code, 0))
+                    from (select unnest(cast(? as text[])) as code order by code) ordered_codes
+                    """)) {
+                statement.setString(1, market.toString());
+                statement.setArray(2, values);
+                statement.execute();
+            } finally {
+                values.free();
+            }
+        });
     }
 
-    private static boolean specialCodeMatches(RedemptionCodeIssue issue, RedemptionCodeBatch batch, String code) {
-        return batch != null && batch.getRedemptionType().usesSpecialCode()
+    record InventoryMatch(Long owner, String configuration, String code) {}
+
+    private static boolean eligibleCode(RedemptionCodeIssue issue, RedemptionCodeBatch batch, String code) {
+        if (batch == null) return false;
+        if (batch.getRedemptionType() == RedemptionCodeType.AGENT) return true;
+        return batch.getRedemptionType().usesSpecialCode()
                 && Objects.equals(batch.getRemoteKeyNumber(), 1) && issue.getClaimDate() != null
                 && issue.getMinDepositAmount() != null
                 && batch.specialCode(issue.getClaimDate(), issue.getMinDepositAmount()).equalsIgnoreCase(code);
@@ -89,6 +112,6 @@ public class RedemptionCodeStorage {
     private static boolean nativeId(String value) { return value != null && value.matches("[1-9][0-9]*"); }
 
     private static ApiException collision() {
-        return ApiException.conflict("REDEMPTION_CODE_EXISTS", "兑换码已保存到其他任务，且未核实为不同远端配置的特殊码；请核对配置身份后重试下载");
+        return ApiException.conflict("REDEMPTION_CODE_EXISTS", "发现已有同码库存，请核对盘口、远端配置 ID 和兑换码类型后重试下载");
     }
 }
