@@ -97,11 +97,20 @@ public class RedemptionPolicyUpdateService {
     }
 
     private Context recordCreationCheck(Context expected, UnifiedRedemptionRemoteExecutorClient.ReuseCheck result, boolean matched) {
-        var s=expected.snapshot(); lock(s.issueId(),s.ownerId());
+        var s=expected.snapshot();
+        // Only serialize local completion. The final reward reader must see all sibling
+        // commits when deciding whether the batch is ready for publication.
+        if (MiniGameExecution.current()!=null)
+            em.refresh(batch(s.batchId()), LockModeType.PESSIMISTIC_WRITE);
+        lock(s.issueId(),s.ownerId());
         var current=context(s.issueId(),null);
         if (!s.equals(current.snapshot()) || !expected.configurationId().equals(current.configurationId())) throw changed();
         var target=issue(s.issueId());
         if (RedemptionRewardCheck.pending(target)) {
+            if (matched && target.getRemoteGroupKey() == null && target.getReusedFromIssue() == null
+                    && target.getGameCode() != null && !target.getGameCode().isBlank()
+                    && result.groupKey() != null && !result.groupKey().isBlank())
+                target.setRemoteGroupKey(result.groupKey());
             target.setWorkflowStatus(matched ? "CREATED" : RedemptionRewardCheck.CONFIRM);
             target.setRemoteError(matched ? null : RedemptionRewardCheck.difference(result,s.bonusMin(),s.bonusMax()));
             issues.saveAndFlush(target); progress.refresh(batch(target.getBatchId())); batches.flush();

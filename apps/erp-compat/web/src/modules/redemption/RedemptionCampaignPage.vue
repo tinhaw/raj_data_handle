@@ -24,6 +24,7 @@ import type {
   RedemptionRewardTierPreset,
 } from '@/api/types'
 import { saveDownloadedFile } from '@/utils/download'
+import MiniGameProgress from './MiniGameProgress.vue'
 import RedemptionTaskDeletionDialog from './RedemptionTaskDeletionDialog.vue'
 import { useSessionStore } from '@/stores/session'
 
@@ -54,6 +55,9 @@ type ValidityMode = 'CLAIM_DAY' | 'CUSTOM_OFFSETS'
 
 interface CodeGroupForm {
   gameDailyCount: number
+  dailyTime: string
+  autoDelete: boolean
+  cleanupConfirmed: boolean
   gameMin?: number
   gameMax?: number
   dateRange: [string, string]
@@ -461,14 +465,22 @@ function isMiniGame() { return form.value.redemptionType === 'MINI_GAME' }
 const gameProgress = ref('')
 const pauseGame = ref(false)
 let gamePlan: Record<string, string[]> = {}
+const gameCreatorCounts = ref<Record<string, number>>({})
 let previousOptions: RedemptionRemoteCreationOptions | undefined
 let datesEdited = false
 function gameCreationSummary() {
   const total = expectedTaskCount()
-  const minutes = Math.ceil(total * form.value.remoteOptions.creationIntervalSeconds / 60)
+  const accounts = form.value.remoteMarketIds.map(id => gameCreatorCounts.value[String(id)] || 0)
+  const width = Math.min(total / 4, ...accounts)
+  const minutes = width ? Math.ceil(Math.ceil(total / 4 / width) * form.value.remoteOptions.creationIntervalSeconds / 60) : 0
   const estimate = minutes >= 60 ? Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分钟' : minutes + ' 分钟'
-  return '四个盘口每天共用 ' + form.value.gameDailyCount + ' 个码，合计 ' + total / 4 + ' 个不同码，串行创建 ' + total +
-    ' 条远端配置。每码每盘口限领一次，仅兑换日当天有效。按当前间隔估算约需 ' + estimate + '，实际可能更久。请保持页面打开，可暂停后继续。'
+  const timing = width && accounts.length === 4
+    ? form.value.remoteMarketIds.map((id,i) => marketLabel(id) + ' ' + Math.min(total / 4,accounts[i]) + ' 个账号').join('、') +
+      '。按最慢盘口的间隔估算约需 ' + estimate + '，实际耗时还取决于排队和远端响应。'
+    : '每个盘口由具备创建及配置读取权限的账号分工，间隔按账号单独计时。'
+  return '四个盘口每天共用 ' + form.value.gameDailyCount + ' 个码，合计 ' + total / 4 + ' 个不同码，后台并行创建 ' + total +
+    ' 条远端配置。每码每盘口限领一次，仅兑换日当天有效。' + timing + '关闭页面后继续运行。次日印度时间 ' + form.value.dailyTime + ' 统计领取。' +
+    (form.value.autoDelete ? '四盘口统计完整后永久删除本任务当天的非共享远端配置。' : '保留远端配置。')
 }
 function isTgDelivery() { return form.value.redemptionType === 'TG_DELIVERY' }
 function isAllUsersTier(tier: CodeGroupTierDraft) { return tier.userType === 'ALL_USERS' }
@@ -489,6 +501,9 @@ function newCodeGroupForm(): CodeGroupForm {
   const range = futureRange(7)
   return {
     gameDailyCount: 1,
+    dailyTime: '00:00',
+    autoDelete: true,
+    cleanupConfirmed: false,
     dateRange: range,
     validityMode: 'CLAIM_DAY',
     validFromDayOffset: 0,
@@ -686,6 +701,7 @@ function uncreatedIssues(row: CodeGroupRow) {
   return pendingRemoteCreationIssues(row).filter(issue => !issue.remoteConfigurationId && !issue.remoteReferenceId && !issue.overviewHasConfiguration && !issue.overviewHasReference)
 }
 function canContinuePendingCreation(row: CodeGroupRow) {
+  if (row.detail.batch.backgroundGame) return false
   return canGenerate.value && row.detail.batch.status === 'CREATING' && !row.detail.batch.publishedAt
     && !hasRemoteCreationInProgress(row) && countIssues(uncreatedIssues(row)) > 0
 }
@@ -822,6 +838,7 @@ function taskStatus(task: CodeGroupTask) {
   if (!isMultiMarketTask(task)) return groupStatus(taskPrimary(task))
   // Creation problems must remain visible even when other markets have already published.
   if (task.members.some(member => countIssues(failedRemoteCreationIssues(member)) > 0)) return { text: '配置创建失败', type: 'danger' as const }
+  if (task.members.some(m => m.detail.batch.backgroundGame && m.detail.batch.status === 'CREATING')) return { text: '后台创建 · 查看进度', type: 'warning' as const }
   if (task.members.some(isCreatingConfigurations)) return { text: task.members.some(isRepairing) ? '补齐缺失配置中' : '配置创建中', type: 'warning' as const }
   if (task.members.some(hasRemoteCreationInProgress)) return { text: '创建结果待确认', type: 'warning' as const }
   if (task.members.some(member => isRepairing(member) && !repairReadyForPublish(member))) return { text: '待补齐缺失配置', type: 'warning' as const }
@@ -1170,6 +1187,7 @@ async function openCodeGroupDialog() {
   previousOptions = undefined
   datesEdited = false
   form.value = newCodeGroupForm()
+  gameCreatorCounts.value = {}
   marketTierDrafts.value = {}
   activeMarketTab.value = ''
   codeGroupDialogVisible.value = true
@@ -1478,6 +1496,9 @@ function wait(milliseconds: number) {
 function validateForm() {
   if (isMiniGame()) {
     const { gameDailyCount, gameMin, gameMax } = form.value
+    if (!hasPermission('REDEMPTION_STATS_SYNC')) return '后台小游戏需要领取统计同步权限'
+    if (!form.value.dailyTime) return '请选择每日统计时间'
+    if (form.value.autoDelete && !form.value.cleanupConfirmed) return '请单独授权次日清理，或关闭自动清理'
     if (new Set(form.value.remoteMarketIds.map(String)).size !== 4) return '小游戏需要选择四个不同盘口'
     if (!Number.isInteger(gameDailyCount) || gameDailyCount < 1 || gameDailyCount > 5000) return '每天生成数量请输入 1–5000 的整数'
     if (gameMin == null || gameMax == null || !Number.isInteger(gameMin) || !Number.isInteger(gameMax)
@@ -1532,6 +1553,9 @@ async function checkCreationDuplicates() {
     const preview = await api.redemption.previewGame(form.value.dateRange[0], form.value.dateRange[1],
       form.value.gameDailyCount, form.value.remoteMarketIds, checkRemoteDuplicates.value)
     if (checkRemoteDuplicates.value && !preview.check.remoteChecked) throw Error('远端查重未完成，本次未创建配置')
+    gameCreatorCounts.value = preview.creatorCounts
+    const missing = form.value.remoteMarketIds.filter(id => !preview.creatorCounts[String(id)])
+    if (missing.length) throw Error(missing.map(marketLabel).join('、') + ' 缺少同时具备创建和配置读取权限的可用账号')
     gamePlan = preview.codes
     duplicateConflicts.value = preview.check.conflicts
   } else {
@@ -1686,10 +1710,14 @@ async function createCodeGroup() {
       }
     }
     if (isMiniGame()) {
-      const ids = await api.redemption.createGame(gameGroups, form.value.gameDailyCount, gamePlan)
+      const id = await api.redemption.startGame(gameGroups, form.value.gameDailyCount, gamePlan,
+        form.value.dailyTime, form.value.autoDelete, form.value.autoDelete && form.value.cleanupConfirmed)
       gamePlan = {}
+      form.value.cleanupConfirmed = false
       codeGroupDialogVisible.value = false
-      for (const id of ids) created.push(await api.redemption.batch(id))
+      ElMessage.success('已提交四盘口多账号后台创建，关闭页面后仍会继续')
+      await navigateTaskDetail(id)
+      return
     }
     if (!created.length) {
       ElMessage.error(`所有盘口的兑换码组均创建失败：${failedMarkets.join('；')}`)
@@ -3141,6 +3169,18 @@ onUnmounted(() => {
             <el-form-item label="兑换金额下限" required><el-input-number v-model="form.gameMin" :min="0" :max="1000000" :precision="0" controls-position="right" placeholder="请输入整数" /></el-form-item>
             <el-form-item label="兑换金额上限" required><el-input-number v-model="form.gameMax" :min="0" :max="1000000" :precision="0" controls-position="right" placeholder="请输入整数" /></el-form-item>
           </div>
+          <div class="code-group-form__grid code-group-form__grid--options">
+            <el-form-item label="次日统计时间（印度时间）" required>
+              <el-time-picker v-model="form.dailyTime" format="HH:mm" value-format="HH:mm" :clearable="false" />
+            </el-form-item>
+            <el-form-item label="统计完整后自动清理">
+              <el-switch v-model="form.autoDelete" @change="form.cleanupConfirmed = false" />
+            </el-form-item>
+          </div>
+          <el-checkbox v-if="form.autoDelete" v-model="form.cleanupConfirmed">
+            我授权本任务在次日四个盘口统计完整后永久删除前一天的远端配置，跳过共享项，保留本地统计和历史。
+          </el-checkbox>
+          <p v-else class="field-note">只统计领取，保留远端配置。本任务创建后不能补开自动清理。</p>
           <p class="field-note">全部用户和渠道，无充值门槛。每日刷新，领奖判断条件不勾选。每个码在各盘口按用户、设备、登录 IP、注册 IP 分别限领 1 次。</p>
         </section>
         <template v-else>
@@ -3361,6 +3401,8 @@ onUnmounted(() => {
     <el-alert v-if="codeGroupLoadError" :title="codeGroupLoadError" type="error" :closable="false" show-icon />
 
       <template v-if="selectedGroup">
+        <MiniGameProgress v-if="selectedGroup.detail.batch.backgroundGame && selectedTaskId" :key="String(selectedTaskId)"
+          :task-id="selectedTaskId" :members="selectedTaskMembers.map(m => m.detail.batch)" @finished="loadTaskDetail" />
         <el-tabs v-if="selectedTaskMembers.length > 1" v-model="activeTaskBatchId" class="task-market-tabs" @tab-change="selectTaskMember">
           <el-tab-pane v-for="member in selectedTaskMembers" :key="member.detail.batch.id" :name="String(member.detail.batch.id)" :label="taskMemberLabel(member)" />
         </el-tabs>

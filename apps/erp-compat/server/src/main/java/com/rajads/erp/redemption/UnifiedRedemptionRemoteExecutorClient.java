@@ -413,24 +413,31 @@ public class UnifiedRedemptionRemoteExecutorClient {
         return result;
     }
 
+    CompatibilityRemoteRegistry gameRegistry() {
+        var body = postJson("/registry", Map.of(), "后台账号授权被拒绝", "GAME_REGISTRY", "后台账号信息不可用");
+        return objectMapper.convertValue(body, CompatibilityRemoteRegistry.class);
+    }
+
     private JsonNode postJson(
             String suffix,
             Object payload,
             String rejectedDetail,
             String rejectedCode,
             String unavailableDetail) {
-        String cookieValue = sessionCookie();
-        if (cookieValue == null || cookieValue.isBlank() || containsHeaderBreak(cookieValue)) {
+        var game = MiniGameExecution.current();
+        String cookieValue = game == null ? sessionCookie() : null;
+        if (game == null && (cookieValue == null || cookieValue.isBlank() || containsHeaderBreak(cookieValue))) {
             throw new CompatibilityIdentityUnavailableException("缺少统一登录会话");
         }
         try {
-            URI uri = URI.create(executorUri.toString().replaceAll("/$", "") + suffix);
-            HttpRequest request = HttpRequest.newBuilder(uri)
+            URI uri = URI.create(executorUri.toString().replaceAll("/$", "") + (game == null ? suffix : "/mini-game-step"));
+            var builder = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(suffix.startsWith("/deletion/") || suffix.equals("/duplicate-check") ? 90 : 45))
                     .header("Accept", "application/json")
-                    .header("Content-Type", "application/json")
-                    .header("Cookie", sessionCookieName + "=" + cookieValue)
-                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(payload)))
+                    .header("Content-Type", "application/json");
+            if (game == null) builder.header("Cookie", sessionCookieName + "=" + cookieValue);
+            String body = game == null ? objectMapper.writeValueAsString(payload) : game.authorize(objectMapper, suffix, payload);
+            HttpRequest request = builder.POST(HttpRequest.BodyPublishers.ofString(body))
                     .build();
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() < 200 || response.statusCode() >= 300) {

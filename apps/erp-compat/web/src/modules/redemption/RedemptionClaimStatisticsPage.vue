@@ -6,11 +6,13 @@ import { claimStatisticsApi } from '@/api/client'
 import { claimIntervals, type ClaimStatistics, type ClaimColumn, type ClaimCell, type ClaimCode, type ClaimRecord, type ClaimRun } from '@/api/claimStatistics'
 import { useSessionStore } from '@/stores/session'
 import { saveDownloadedFile } from '@/utils/download'
+import MiniGameProgress from './MiniGameProgress.vue'
 import RedemptionClaimTrend from './RedemptionClaimTrend.vue'
 import ClaimConfigurationIds from './ClaimConfigurationIds.vue'
 
 const route = useRoute(), router = useRouter(), session = useSessionStore()
 const taskId = computed(() => String(route.params.taskId))
+const managedGame = ref(false)
 const compact = ref(window.innerWidth <= 640)
 function measureViewport() { compact.value = window.innerWidth <= 640 }
 const data = ref<ClaimStatistics>()
@@ -152,12 +154,19 @@ onUnmounted(() => { disposed = true; generation++; stopPolling(); window.removeE
 <template>
   <section class="claim-statistics-page">
     <el-button link type="primary" class="back-link" @click="back">← 返回兑换码管理</el-button>
-    <div class="page-header"><div><h2>兑换码领取统计</h2><p>任务 {{ data?.taskNumber || taskId }} · 按实际领取日期统计 · 单位：次</p></div><div class="page-actions"><el-button v-if="canSync" @click="openSettings">同步设置</el-button><el-button v-if="canSync" type="primary" :loading="syncing" @click="syncNow">立即同步</el-button><el-button v-if="canExport" :loading="exporting" :disabled="!data || loading" @click="exportData">导出</el-button></div></div>
+    <div class="page-header"><div><h2>兑换码领取统计</h2><p>任务 {{ data?.taskNumber || taskId }} · 按实际领取日期统计 · 单位：次</p></div><div class="page-actions"><el-button v-if="canSync && !managedGame" @click="openSettings">同步设置</el-button><el-button v-if="canSync" type="primary" :loading="syncing" @click="syncNow">立即同步</el-button><el-button v-if="canExport" :loading="exporting" :disabled="!data || loading" @click="exportData">导出</el-button></div></div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon><template v-if="data">当前保留上次查询结果，请重试查询。</template></el-alert>
     <div class="claim-filters"><label>实际领取日期<el-date-picker v-model="dates" type="daterange" value-format="YYYY-MM-DD" start-placeholder="开始日期" end-placeholder="结束日期" :clearable="false" /></label><label>盘口<el-select v-model="sourceId" placeholder="全部盘口" clearable><el-option label="全部盘口" value="" /><el-option v-for="item in sourceOptions" :key="item.value" :label="item.label" :value="item.value" /></el-select></label><el-button :loading="loading" @click="load()">查询</el-button></div>
     <el-alert v-if="partial" title="部分配置尚未同步或更新失败；标注“部分”的数字及合计不代表完整数量。" type="warning" :closable="false" show-icon />
-    <div v-if="data" class="claim-status-strip" aria-live="polite"><span>自动同步：{{ data.schedule.enabled ? `每 ${intervalLabel}` : '关闭' }}</span><span>最近成功轮次：{{ time(data.schedule.lastSucceededAt) }}</span><span>下次计划：{{ data.schedule.activeRun ? '本轮结束后安排' : time(data.schedule.nextRunAt) }}</span></div>
+    <MiniGameProgress :key="taskId" :task-id="taskId" @managed="managedGame = $event" @finished="load()" />
+    <div v-if="data && !managedGame" class="claim-status-strip" aria-live="polite"><span>自动同步：{{ data.schedule.enabled ? `每 ${intervalLabel}` : '关闭' }}</span><span>最近成功轮次：{{ time(data.schedule.lastSucceededAt) }}</span><span>下次计划：{{ data.schedule.activeRun ? '本轮结束后安排' : time(data.schedule.nextRunAt) }}</span></div>
     <div v-if="activeRun" class="claim-run" role="status">{{ runLabel }}<span v-if="activeRun.progress.errors?.length"> · {{ activeRun.progress.errors[0]?.message }}</span></div>
+    <details v-if="managedGame && activeRun?.progress.accountUsage?.length" class="game-readers">
+      <summary>本轮已有 {{ activeRun.progress.accountUsage.length }} 个账号完成读取，查看分工</summary>
+      <div v-for="reader in activeRun.progress.accountUsage" :key="reader.accountId">
+        {{ markets.find(m => m.id === reader.sourceId)?.name || reader.sourceId }} · {{ reader.accountName }} · 已统计 {{ reader.groups }} 组
+      </div>
+    </details>
     <el-table :key="data?.columns.map(column => column.key).join(',')" v-loading="loading" :data="data?.rows || []" row-key="date" border show-summary :summary-method="summaries" class="claim-matrix" empty-text="尚无领取统计，请先同步领取记录">
       <el-table-column prop="date" label="实际领取日" fixed :width="compact ? 110 : 125" />
       <el-table-column v-for="market in markets" :key="market.id" :label="`${market.name} · ${market.timezone}`" align="center">
@@ -190,6 +199,8 @@ onUnmounted(() => { disposed = true; generation++; stopPolling(); window.removeE
 </template>
 
 <style scoped>
+.game-readers { margin-block: 8px; font-size: 13px; line-height: 1.8; }
+.game-readers summary { color: var(--el-color-primary); cursor: pointer; }
 .claim-count-cell { display: grid; justify-items: end; gap: 2px; }
 :global(body:has(.claim-statistics-page)){min-width:320px}
 :global(body:has(.claim-statistics-page) .app-shell > .el-container){min-width:0}

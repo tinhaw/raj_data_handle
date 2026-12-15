@@ -146,8 +146,10 @@ public class RedemptionDuplicateCheckService {
             for (var market : draft.marketIds()) for (String code : codes) wanted.add(new Key(market, code));
         }
         conflicts.addAll(checkCodes(wanted, draft.checkRemote()).conflicts());
+        var creators = new LinkedHashMap<Long,Integer>();
+        for (var market : draft.marketIds()) creators.put(market,directory.gameCreators(market).size());
         return new MiniGameCodes.Preview(plan, new Result(Math.toIntExact(days * draft.dailyCount() * 4),
-                draft.checkRemote(), conflicts));
+                draft.checkRemote(), conflicts),creators);
     }
 
     public Result check(Request request) {

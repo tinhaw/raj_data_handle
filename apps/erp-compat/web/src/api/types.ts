@@ -375,6 +375,7 @@ export interface RedemptionCodeIssue {
 }
 
 export interface RedemptionCodeBatch {
+  backgroundGame?: boolean
   id: string | number
   /** Operator-facing task ID shared by every market in one multi-market request. */
   taskId?: string | number

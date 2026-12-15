@@ -164,7 +164,7 @@ public final class RedemptionDtos {
                                 java.time.LocalDateTime remoteScheduledPublishAt, String remotePublishNote,
                                 Instant remotePublishCancelledAt, RemoteCreationOptionsResponse remoteOptions,
                                 Long taskId, String taskNumber, String subtaskNumber, String operatorUsername,
-                                RedemptionCodeNaming specialCodeNaming) {
+                                RedemptionCodeNaming specialCodeNaming, boolean backgroundGame) {
         /** Historical expectedCodeCount/importedCount count configurations, not individual codes. */
         @com.fasterxml.jackson.annotation.JsonProperty
         public int plannedCodeCount() { return expectedCodeCount * codesPerGroup(); }

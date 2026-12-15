@@ -27,6 +27,13 @@ from packages.domain.services.erp_redemption_remote_http_adapter import (
     ErpRemoteAccountReadGrant,
     RajAdminGiftCodeAdapter,
 )
+from packages.domain.services.mini_game_daily import (
+    complete_game,
+    game_accounts,
+    game_scope,
+    schedule_games,
+    select_daily_groups,
+)
 from packages.domain.services.redemption_claim_reader import ClaimReadError, fetch_claim_snapshot
 from packages.domain.services.redemption_claim_service import (
     ClaimError,
@@ -46,6 +53,10 @@ from packages.domain.services.remote_account_session_service import account_sess
 
 LEASE_TIME = timedelta(minutes=30)
 CAPABILITY = "ERP_REDEMPTION_CLAIM_READ"
+
+
+class GameAccountBusy(ClaimError):
+    pass
 
 
 class ClaimAccountUnavailable(ClaimError):
@@ -176,6 +187,7 @@ async def read_group(
     transport=None,
     settings=None,
     preferred_account_id=None,
+    account_locks=None,
 ):
     """Try one complete snapshot per account; never combine pages between accounts."""
     async with factory() as session:
@@ -222,17 +234,34 @@ async def read_group(
     for candidate in candidates:
         attempted.append(candidate.id)
         try:
-            result = await _read_group_using_account(
-                factory,
-                run_id,
-                token,
-                group_id,
-                actor,
-                account_id=candidate.id,
-                expected_binding=binding,
-                transport=transport,
-                settings=settings,
+            # A fallback must not overlap the account's own assigned group.
+            lock = (
+                account_locks.setdefault(candidate.id, asyncio.Lock())
+                if account_locks is not None
+                else asyncio.Lock()
             )
+            async with lock:
+                deadline = asyncio.get_running_loop().time() + 430
+                while True:
+                    try:
+                        result = await _read_group_using_account(
+                            factory,
+                            run_id,
+                            token,
+                            group_id,
+                            actor,
+                            account_id=candidate.id,
+                            expected_binding=binding,
+                            transport=transport,
+                            settings=settings,
+                        )
+                        break
+                    except GameAccountBusy:
+                        # No transaction held during the wait. Recheck run, binding
+                        # and grants before the next attempt, before any remote read.
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise
+                        await asyncio.sleep(0.5)
             return GroupReadResult(
                 result.records,
                 result.pages,
@@ -258,6 +287,7 @@ async def read_group(
 async def schedule_due(factory=AsyncSessionLocal, *, now=None) -> None:
     now = now or datetime.now(UTC)
     async with factory() as session:
+        await schedule_games(session, now)
         due = list(
             await session.scalars(
                 select(RedemptionClaimSchedule)
@@ -372,7 +402,22 @@ async def _read_group_using_account(
         )
         if not group.group_key:
             raise ClaimError("远端兑换码组标识尚未登记，请先核对配置。")
-        if not await acquire_source(session, source.source_id, token):
+        # Siblings share the run token but must never release each other's leases.
+        lease_key = source.source_id
+        game = group.snapshot.get("redemptionType") == "MINI_GAME"
+        if game:
+            projection = await session.scalar(
+                select(ErpCompatibilityIdMap.legacy_id).where(
+                    ErpCompatibilityIdMap.entity_type == "remote_account",
+                    ErpCompatibilityIdMap.canonical_id == account.id,
+                )
+            )
+            if projection is None:
+                raise ClaimAccountUnavailable("小游戏读取账号缺少统一映射。")
+            lease_key = f"game:{projection}"
+        if not await acquire_source(session, lease_key, token):
+            if game:
+                raise GameAccountBusy("账号正在执行其他小游戏任务。")
             raise ClaimError("该盘口已有同步运行，本轮稍后重试。")
         envelope = credential_envelope_for_account(account=account, source=source)
         if envelope is None:
@@ -403,9 +448,7 @@ async def _read_group_using_account(
                     raise ClaimError("同步期间读取账号授权已变化，已停止本组同步。", 403) from exc
                 if scope != expected_scope:
                     raise ClaimError("同步期间任务账号或远端配置已变化，请重新同步。")
-                lease = await checkpoint.get(
-                    RedemptionClaimLease, source.source_id, with_for_update=True
-                )
+                lease = await checkpoint.get(RedemptionClaimLease, lease_key, with_for_update=True)
                 if not lease or lease.token != token or utc(lease.expires_at) <= datetime.now(UTC):
                     raise ClaimError("盘口同步租约已失效。")
                 current.lease_expires_at = datetime.now(UTC) + LEASE_TIME
@@ -450,9 +493,7 @@ async def _read_group_using_account(
             return result
         finally:
             async with factory() as cleanup:
-                lease = await cleanup.get(
-                    RedemptionClaimLease, source.source_id, with_for_update=True
-                )
+                lease = await cleanup.get(RedemptionClaimLease, lease_key, with_for_update=True)
                 if lease and lease.token == token:
                     lease.expires_at = datetime.now(UTC)
                     await cleanup.commit()
@@ -483,111 +524,171 @@ async def process_claim_sync(factory=AsyncSessionLocal, *, transport=None, setti
             await owned_run(session, run_id, token)
             await authorize(session, actor, sync=True)
             groups = await materialize_groups(session, task_id)
-            ids = [g.id for g in groups]
-            progress["totalGroups"] = len(ids)
-            await session.commit()
-        for group_id in ids:
-            async with factory() as session:
-                await owned_run(session, run_id, token)
-                group = await session.get(RedemptionClaimGroup, group_id)
-                routing_key = (group.source_id, group.account_projection_id)
-                today = datetime.now(UTC).astimezone(ZoneInfo(group.snapshot["timezone"])).date()
-                if trigger == "automatic" and (
-                    today < day(group.snapshot["validFrom"])
-                    or (
-                        today > day(group.snapshot["validTo"]) + timedelta(days=3)
-                        and group.last_succeeded_at
-                        and utc(group.last_succeeded_at)
-                        .astimezone(ZoneInfo(group.snapshot["timezone"]))
-                        .date()
-                        >= day(group.snapshot["validTo"]) + timedelta(days=3)
-                        and not group.last_error
+            if trigger == "game_daily":
+                groups = select_daily_groups(groups, *await game_scope(session, run_id))
+            elif any(g.snapshot.get("redemptionType") == "MINI_GAME" for g in groups):
+                # Once cleanup starts, reading removed groups can invalidate retained
+                # history. Settled dates have immutable local snapshots.
+                settled = {
+                    day(d)
+                    for d in await session.scalars(
+                        text("""
+                        select business_day from erp_compat_game_days
+                        where task_id=:task and state='COMPLETE'
+                    """),
+                        {"task": task_id},
                     )
-                ):
-                    progress["skippedGroups"] += 1
+                }
+                groups = [g for g in groups if day(g.snapshot["claimDate"]) not in settled]
+            by_market = {}
+            for g in groups:
+                key = g.source_id if g.snapshot.get("redemptionType") == "MINI_GAME" else None
+                by_market.setdefault(key, []).append(g.id)
+            lanes = []
+            for source_id, ids in by_market.items():
+                if source_id is None:
+                    lanes.append((ids, None))
                     continue
-            error = None
-            read_result = None
-            failed_account_ids = []
-            for attempt in range(3):
-                try:
-                    result = await read_group(
-                        factory,
-                        run_id,
-                        token,
-                        group_id,
-                        actor,
-                        transport=transport,
-                        settings=settings,
-                        preferred_account_id=preferred_accounts.get(routing_key),
+                accounts = await game_accounts(session, source_id, CAPABILITY)
+                if not accounts:
+                    raise ClaimError("小游戏盘口没有可用的领取记录读取账号。", 403)
+                width = min(len(ids), len(accounts))
+                for i, (account_id, _) in enumerate(accounts[:width]):
+                    lanes.append((ids[i::width], account_id))
+            progress["totalGroups"] = len(groups)
+            await session.commit()
+
+        account_locks = {}
+        open_reads = asyncio.Semaphore(20)
+
+        async def process_lane(ids, assigned):
+
+            for group_id in ids:
+                async with factory() as session:
+                    await owned_run(session, run_id, token)
+                    group = await session.get(RedemptionClaimGroup, group_id)
+                    routing_key = (group.source_id, group.account_projection_id)
+                    today = (
+                        datetime.now(UTC).astimezone(ZoneInfo(group.snapshot["timezone"])).date()
                     )
-                    read_result = result
-                    preferred_accounts[routing_key] = result.account_id
-                    progress["completedGroups"] += 1
-                    progress["pages"] += result.pages
-                    progress["records"] += len(result.records)
-                    backup = result.account_id != result.primary_account_id
-                    progress["backupGroups"] += int(backup)
-                    usage = account_usage.setdefault(
-                        result.account_id,
-                        {
-                            "sourceId": result.source_id,
-                            "accountId": result.account_id,
-                            "accountName": result.account_name,
-                            "backup": backup,
-                            "groups": 0,
-                        },
-                    )
-                    usage["groups"] += 1
-                    progress["accountUsage"] = list(account_usage.values())
-                    error = None
-                    break
-                except (ClaimError, ClaimReadError, ErpRedemptionRemoteHttpError) as exc:
-                    error = str(exc)
-                    failed_account_ids = (
-                        list(exc.account_ids) if isinstance(exc, ClaimReadAccountsFailed) else []
-                    )
-                    # Fail closed for authorization/configuration/pagination errors.
-                    transient = (
-                        isinstance(exc, (ErpRedemptionRemoteHttpError, ClaimReadAccountsFailed))
-                        and exc.retryable
-                    )
-                    if not transient or attempt == 2:
-                        break
-                    await asyncio.sleep(attempt + 1)
-            async with factory() as session:
-                run = await owned_run(session, run_id, token)
-                if read_result and read_result.account_id != read_result.primary_account_id:
-                    switch = (
-                        read_result.source_id,
-                        read_result.primary_account_id,
-                        read_result.account_id,
-                    )
-                    if switch not in recorded_switches:
-                        await write_audit(
-                            session,
-                            action="redemption_claims.read_account_fallback",
-                            actor_user_id=actor,
-                            target_type="redemption_task",
-                            target_id=str(task_id),
-                            metadata={
-                                "runId": run_id,
-                                "sourceId": read_result.source_id,
-                                "fromAccountId": read_result.primary_account_id,
-                                "toAccountId": read_result.account_id,
-                                "attemptedAccountIds": list(read_result.attempted_account_ids),
+                    if trigger == "automatic" and (
+                        today < day(group.snapshot["validFrom"])
+                        or (
+                            today > day(group.snapshot["validTo"]) + timedelta(days=3)
+                            and group.last_succeeded_at
+                            and utc(group.last_succeeded_at)
+                            .astimezone(ZoneInfo(group.snapshot["timezone"]))
+                            .date()
+                            >= day(group.snapshot["validTo"]) + timedelta(days=3)
+                            and not group.last_error
+                        )
+                    ):
+                        progress["skippedGroups"] += 1
+                        continue
+                error = None
+                read_result = None
+                failed_account_ids = []
+                for attempt in range(3):
+                    try:
+                        async with open_reads:
+                            result = await read_group(
+                                factory,
+                                run_id,
+                                token,
+                                group_id,
+                                actor,
+                                transport=transport,
+                                settings=settings,
+                                preferred_account_id=assigned
+                                or preferred_accounts.get(routing_key),
+                                account_locks=account_locks,
+                            )
+                        read_result = result
+                        if not assigned:
+                            preferred_accounts[routing_key] = result.account_id
+                        progress["completedGroups"] += 1
+                        progress["pages"] += result.pages
+                        progress["records"] += len(result.records)
+                        backup = result.account_id != (assigned or result.primary_account_id)
+                        progress["backupGroups"] += int(backup)
+                        usage = account_usage.setdefault(
+                            result.account_id,
+                            {
+                                "sourceId": result.source_id,
+                                "accountId": result.account_id,
+                                "accountName": result.account_name,
+                                "backup": backup,
+                                "groups": 0,
                             },
                         )
-                        recorded_switches.add(switch)
-                if error:
-                    group = await session.get(RedemptionClaimGroup, group_id)
-                    group.last_error = error[:500]
-                    progress["failedGroups"] += 1
-                    progress["errors"].append({"groupId": group_id, "message": error[:500]})
-                    if failed_account_ids:
-                        progress["errors"][-1]["accountIds"] = failed_account_ids
-                run.progress = dict(progress)
-                await session.commit()
+                        usage["groups"] += 1
+                        progress["accountUsage"] = list(account_usage.values())
+                        error = None
+                        break
+                    except (ClaimError, ClaimReadError, ErpRedemptionRemoteHttpError) as exc:
+                        error = str(exc)
+                        failed_account_ids = (
+                            list(exc.account_ids)
+                            if isinstance(exc, ClaimReadAccountsFailed)
+                            else []
+                        )
+                        # Fail closed for authorization/configuration/pagination errors.
+                        transient = (
+                            isinstance(exc, (ErpRedemptionRemoteHttpError, ClaimReadAccountsFailed))
+                            and exc.retryable
+                        )
+                        if not transient or attempt == 2:
+                            break
+                        await asyncio.sleep(attempt + 1)
+                async with factory() as session:
+                    run = await owned_run(session, run_id, token)
+                    if read_result and read_result.account_id != (
+                        assigned or read_result.primary_account_id
+                    ):
+                        switch = (
+                            read_result.source_id,
+                            assigned or read_result.primary_account_id,
+                            read_result.account_id,
+                        )
+                        if switch not in recorded_switches:
+                            await write_audit(
+                                session,
+                                action="redemption_claims.read_account_fallback",
+                                actor_user_id=actor,
+                                target_type="redemption_task",
+                                target_id=str(task_id),
+                                metadata={
+                                    "runId": run_id,
+                                    "sourceId": read_result.source_id,
+                                    "fromAccountId": assigned or read_result.primary_account_id,
+                                    "toAccountId": read_result.account_id,
+                                    "attemptedAccountIds": list(read_result.attempted_account_ids),
+                                },
+                            )
+                            recorded_switches.add(switch)
+                    if error:
+                        group = await session.get(RedemptionClaimGroup, group_id)
+                        group.last_error = error[:500]
+                        progress["failedGroups"] += 1
+                        # Bound the progress payload on large jobs, preserving per-group errors.
+                        if len(progress["errors"]) < 100:
+                            progress["errors"].append({"groupId": group_id, "message": error[:500]})
+                            if failed_account_ids:
+                                progress["errors"][-1]["accountIds"] = failed_account_ids
+                    run.progress = dict(progress)
+                    await session.commit()
+                if error and trigger == "game_daily":
+                    # Don't hammer a denied or unhealthy market thousands of times.
+                    break
+
+        # Each account owns its sessions and processes one group at a time. Drain all
+        # readers before releasing the lease, even if a sibling failed unexpectedly.
+        results = await asyncio.gather(
+            *(process_lane(ids, account) for ids, account in lanes), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
     except Exception as exc:
         # Never persist arbitrary adapter/SQL exception strings or credentials.
         message = (
@@ -608,6 +709,24 @@ async def process_claim_sync(factory=AsyncSessionLocal, *, transport=None, setti
             else "succeeded"
         )
         run.progress = progress
+        if trigger == "game_daily":
+            if run.status == "succeeded":
+                try:
+                    async with session.begin_nested():
+                        await authorize(session, actor, sync=True)
+                        await complete_game(session, run)
+                except ClaimError as exc:
+                    run.status = "failed"
+                    run.progress = {
+                        **progress,
+                        "failedGroups": 1,
+                        "errors": [{"message": str(exc)}],
+                    }
+            if run.status != "succeeded":
+                await session.execute(
+                    text("update erp_compat_game_days set state='FAILED' where run_id=:run"),
+                    {"run": run_id},
+                )
         run.lease_expires_at = None
         if setting and setting.active_run_id == run.id:
             setting.active_run_id = None

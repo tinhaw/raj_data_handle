@@ -799,7 +799,7 @@ public class RedemptionService {
                 batch.getRemotePublishTaskId(), batch.getRemotePublishError(), batch.getRemotePublishMode(),
                 batch.getRemoteScheduledPublishAt(), batch.getRemotePublishNote(), batch.getRemotePublishCancelledAt(), remoteOptionsResponse(batch),
                 batch.getTaskId(), task == null ? null : task.taskNumber(), subtaskNumber(task, batch),
-                task == null ? null : task.getCreatedByUsername(), batch.getSpecialCodeNaming());
+                task == null ? null : task.getCreatedByUsername(), batch.getSpecialCodeNaming(), batch.isBackgroundGame());
     }
 
     private RedemptionCodeTask resolveTask(String exportGroupKey) {

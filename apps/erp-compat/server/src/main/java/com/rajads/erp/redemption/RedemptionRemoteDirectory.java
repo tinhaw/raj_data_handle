@@ -19,6 +19,10 @@ public interface RedemptionRemoteDirectory {
 
     Account selectEnabledForMarket(Long marketId);
 
+    default java.util.List<Long> gameCreators(Long marketId) {
+        return java.util.List.of(selectEnabledForMarket(marketId).id());
+    }
+
     void requireCurrentTags(Long id, Collection<Long> requestedTagIds);
 
     Optional<Account> find(Long id);

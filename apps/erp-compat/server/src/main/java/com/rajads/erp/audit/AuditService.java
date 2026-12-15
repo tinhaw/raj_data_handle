@@ -28,6 +28,12 @@ public class AuditService {
         log.setOperatorId(operatorId);
         log.setBeforeJson(toJson(before));
         log.setAfterJson(toJson(after));
+        Long backgroundActor = com.rajads.erp.redemption.MiniGameExecution.actorId();
+        if (backgroundActor != null) {
+            log.setActorUserId(backgroundActor);
+            repository.save(log);
+            return;
+        }
         log.setRequestId((String) request.getAttribute(RequestIdFilter.REQUEST_ID_ATTRIBUTE));
         log.setIpAddress(request.getRemoteAddr());
         try {

@@ -54,6 +54,12 @@ async def db(tmp_path):
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/claims.db")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        from importlib import import_module
+
+        migration = import_module("database.migrations.versions.20261215_0066_game_jobs")
+        for statement in migration.DDL.split(";"):
+            if statement.strip():
+                await connection.execute(text(statement))
         for ddl in [
             "CREATE TABLE erp_compat_redemption_code_tasks (id INTEGER PRIMARY KEY, "
             "task_date DATE, daily_sequence INTEGER)",
@@ -67,7 +73,8 @@ async def db(tmp_path):
             "remote_configuration_id TEXT, remote_group_key TEXT, tier_name TEXT, "
             "claim_date DATE, min_deposit_amount NUMERIC, bonus_amount NUMERIC, "
             "bonus_max_amount NUMERIC, remote_label_ids_json TEXT, redemption_code TEXT, "
-            "reused_from_issue_id INTEGER)",
+            "reused_from_issue_id INTEGER, game_code TEXT, workflow_status TEXT, "
+            "remote_deletion_state TEXT, row_version INTEGER DEFAULT 0)",
             "CREATE TABLE erp_compat_redemption_issue_codes (issue_id INTEGER, "
             "code_index INTEGER, code TEXT)",
         ]:
@@ -432,14 +439,22 @@ async def test_composite_identity_round_trips_orm_totals_details_and_old_snapsho
         assert await session.scalar(select(func.sum(RedemptionClaimDaily.count))) == 4
         pages = [
             await service.record_details(
-                session, 1, date(2026, 11, 1), group_id, "CODE0001",
-                summary["queryVersion"], page, 1,
+                session,
+                1,
+                date(2026, 11, 1),
+                group_id,
+                "CODE0001",
+                summary["queryVersion"],
+                page,
+                1,
             )
             for page in (1, 2, 3)
         ]
         assert [page["total"] for page in pages] == [3, 3, 3]
         assert [(p["items"][0]["id"], p["items"][0]["uid"]) for p in pages] == [
-            ("1", "800001"), ("1", "800002"), ("2", "800001"),
+            ("1", "800001"),
+            ("1", "800002"),
+            ("2", "800001"),
         ]
         # Keeping the ID while dropping one of its users is still a reduction.
         with pytest.raises(service.ClaimError, match="减少"):
@@ -1083,13 +1098,21 @@ async def test_matrix_and_export_order_survives_database_row_reordering(db, monk
     async with factory() as session:
         original = (await service.materialize_groups(session, 1))[0]
         for issue_id, tier in [(3, "充值300"), (2, "充值200")]:
-            session.add(RedemptionClaimGroup(
-                id=f"historical-{issue_id}", task_id=1, batch_id=1, issue_id=issue_id,
-                source_id="rajwin", account_projection_id=original.account_projection_id,
-                configuration_id=str(40 + issue_id), group_key=f"historical-{issue_id}",
-                column_key=f"tier-{issue_id}", snapshot={**original.snapshot, "tierName": tier},
-                version=1,
-            ))
+            session.add(
+                RedemptionClaimGroup(
+                    id=f"historical-{issue_id}",
+                    task_id=1,
+                    batch_id=1,
+                    issue_id=issue_id,
+                    source_id="rajwin",
+                    account_projection_id=original.account_projection_id,
+                    configuration_id=str(40 + issue_id),
+                    group_key=f"historical-{issue_id}",
+                    column_key=f"tier-{issue_id}",
+                    snapshot={**original.snapshot, "tierName": tier},
+                    version=1,
+                )
+            )
         await session.commit()
         projector = service.projected_groups
         reverse = False
@@ -1127,7 +1150,7 @@ async def test_reused_task_projects_owner_configuration_and_inventory_without_co
         await session.execute(
             text("""INSERT INTO erp_compat_redemption_code_issues
             SELECT 2,2,campaign_tier_id,remote_market_id,NULL,NULL,tier_name,claim_date,
-                min_deposit_amount,bonus_amount,bonus_max_amount,remote_label_ids_json,NULL,1
+                min_deposit_amount,bonus_amount,bonus_max_amount,remote_label_ids_json,NULL,1,NULL,NULL,NULL,0
             FROM erp_compat_redemption_code_issues WHERE id=1""")
         )
         await session.commit()
@@ -1151,3 +1174,406 @@ async def test_reused_task_projects_owner_configuration_and_inventory_without_co
         assert len(originals) == 1
         assert originals[0].issue_id == 1
         assert originals[0].snapshot["codes"] == groups[0].snapshot["codes"]
+
+
+async def game_setup(factory, *, cleanup=True):
+    async with factory() as session:
+        await session.execute(text("delete from erp_compat_redemption_issue_codes"))
+        await session.execute(text("delete from erp_compat_redemption_code_issues"))
+        await session.execute(text("delete from erp_compat_redemption_code_batches"))
+        await session.execute(
+            text("""create table erp_compat_audit_logs
+            (entity_type text, action text, entity_id text)""")
+        )
+        await session.execute(
+            text("""
+            insert into erp_compat_game_schedules
+            (task_id,actor_id,daily_time,daily_count,auto_delete,authorized_at)
+            values (1,1,'00:15',2,:enabled,:authorized)
+        """),
+            {"enabled": cleanup, "authorized": datetime.now(UTC) if cleanup else None},
+        )
+        await session.execute(
+            text("""insert into erp_compat_game_days(task_id,business_day)
+            values (1,'2026-11-01'),(1,'2026-11-02')""")
+        )
+        for i in range(1, 5):
+            session.add(
+                ErpCompatibilityIdMap(entity_type="source", legacy_id=i, canonical_id=f"m{i}")
+            )
+            session.add(
+                SourceConfig(
+                    source_id=f"m{i}",
+                    display_name=f"M{i}",
+                    enabled=True,
+                    base_url="https://example.test",
+                    business_timezone="Asia/Kolkata",
+                )
+            )
+            await session.execute(
+                text("""insert into erp_compat_redemption_code_batches
+                values (:id,1,1,:account,'MINI_GAME',1,0,0)"""),
+                {"id": i, "account": i * 100 + 1},
+            )
+            for n in range(3):
+                identity = f"account-{i}-{n}"
+                legacy = i * 100 + n + 1
+                session.add(
+                    RemoteAccount(
+                        id=identity,
+                        source_id=f"m{i}",
+                        login_username=identity,
+                        display_name=identity,
+                        enabled=True,
+                        is_default=n == 0,
+                        encrypted_credentials="fixture",
+                    )
+                )
+                session.add(
+                    ErpCompatibilityIdMap(
+                        entity_type="remote_account", legacy_id=legacy, canonical_id=identity
+                    )
+                )
+                for capability in (
+                    "ERP_REDEMPTION_CLAIM_READ",
+                    "ERP_REMOTE_CHECK",
+                    "ERP_REDEMPTION_CREATE",
+                    "ERP_REDEMPTION_DELETE",
+                ):
+                    session.add(
+                        RemoteAccountCapability(
+                            account_id=identity,
+                            capability=capability,
+                            enabled=n != 2 or capability == "ERP_REDEMPTION_DELETE",
+                        )
+                    )
+                if n == 2:
+                    continue
+                job = f"create-{i}-{n}"
+                await session.execute(
+                    text("""
+                    insert into erp_compat_game_jobs
+                    (id,task_id,batch_id,market_id,business_day,kind,total,state,account_id)
+                    values (:job,1,:id,:id,'2026-11-01','CREATE',1,'DONE',:account)
+                """),
+                    {"job": job, "id": i, "account": legacy},
+                )
+                await session.execute(
+                    text("""
+                    insert into erp_compat_game_create_items(issue_id,job_id) values(:issue,:job)
+                """),
+                    {"issue": i * 10 + n, "job": job},
+                )
+                await session.execute(
+                    text("""insert into erp_compat_redemption_code_issues
+                    (id,batch_id,campaign_tier_id,remote_market_id,remote_configuration_id,
+                    remote_group_key,tier_name,claim_date,min_deposit_amount,bonus_amount,
+                    bonus_max_amount,remote_label_ids_json,game_code,workflow_status)
+                    values (:issue,:id,1,:id,:config,:key,'game','2026-11-01',0,5,11,'[]',
+                    :code,'CREATED')"""),
+                    {
+                        "issue": i * 10 + n,
+                        "id": i,
+                        "config": str(i * 10 + n),
+                        "key": f"g{i}-{n}",
+                        "code": f"1101rajg123{n}",
+                    },
+                )
+        await session.commit()
+
+
+@pytest.mark.parametrize("mode", ["complete", "partial", "stats_only", "changed"])
+async def test_daily_game_parallel_gate_and_uid_totals(db, monkeypatch, mode):
+    import asyncio
+
+    from packages.domain.services import redemption_claim_worker as worker
+
+    factory, _ = db
+    await game_setup(factory, cleanup=mode != "stats_only")
+    before = datetime(2026, 11, 1, 18, 44, tzinfo=UTC)
+    await schedule_due(factory, now=before)
+    async with factory() as session:
+        assert await session.scalar(select(RedemptionClaimRun)) is None
+    await schedule_due(factory, now=before + timedelta(minutes=1))
+    await schedule_due(factory, now=before + timedelta(minutes=2))
+    active = set()
+    barrier = asyncio.Event()
+    writes = asyncio.Lock()
+
+    async def read(factory, run_id, token, group_id, actor, **kwargs):
+        async with factory() as session:
+            group = await session.get(RedemptionClaimGroup, group_id)
+            assigned = kwargs["preferred_account_id"]
+            assert assigned.startswith("account-" + group.source_id[1:] + "-")
+            assert assigned not in active
+            active.add(assigned)
+            if len(active) == 8:
+                barrier.set()
+            await asyncio.wait_for(barrier.wait(), timeout=4)
+            active.remove(assigned)
+            if mode == "partial" and group.source_id == "m2":
+                raise service.ClaimError("read refused")
+            code = "invalid" if mode == "changed" else group.snapshot["codes"][0]
+            records = [parse_record(record(1, key=code), "group-1", "Asia/Kolkata")]
+            async with writes:
+                await service.publish_group(session, group, records)
+                await session.commit()
+            return worker.GroupReadResult(
+                records, 1, group.source_id, assigned, "A", assigned, (assigned,)
+            )
+
+    monkeypatch.setattr(worker, "read_group", read)
+    assert await process_claim_sync(factory)
+    async with factory() as session:
+        run = (await session.scalars(select(RedemptionClaimRun))).one()
+        assert barrier.is_set() and run.trigger == "game_daily"
+        rows = (
+            await session.execute(
+                text("""select state,claims,users_count
+            from erp_compat_game_days order by business_day""")
+            )
+        ).all()
+        assert rows[0] == (
+            ("COMPLETE", 8, 4) if mode in ("complete", "stats_only") else ("FAILED", None, None)
+        ), run.progress
+        assert rows[1][0] == "WAITING"
+        assert await session.scalar(
+            text("select count(*) from erp_compat_game_jobs where kind='CLEANUP'")
+        ) == (8 if mode == "complete" else 0)
+        assert await session.scalar(text("select count(*) from erp_compat_game_cleanup")) == (
+            8 if mode == "complete" else 0
+        )
+
+
+async def test_game_step_is_one_shot_and_rejects_changed_payload(db):
+    import hashlib
+    import json
+
+    from fastapi import HTTPException
+
+    from apps.api.routers.mini_game import consume_step
+
+    factory, _ = db
+    await game_setup(factory)
+    raw = json.dumps(
+        {
+            "nonce": "random-test",
+            "job": "create-1-0",
+            "action": "/create",
+            "payload": {"account_id": 101, "issue_id": 10, "gift_code": "1101rajg1230"},
+        }
+    ).encode()
+    async with factory() as session:
+        await session.execute(
+            text("""update erp_compat_redemption_code_issues
+            set workflow_status='CREATING_REMOTE',remote_configuration_id=null where id=10""")
+        )
+        await session.execute(
+            text("""update erp_compat_game_jobs set state='RUNNING', issue_id=10,
+            running_account=101,
+            request_hash=:digest,lease_until='2099-01-01' where id='create-1-0'"""),
+            {"digest": hashlib.sha256(raw).hexdigest()},
+        )
+        await session.commit()
+        with pytest.raises(HTTPException):
+            await consume_step(session, raw.replace(b"1230", b"1231"))
+        assert (await consume_step(session, raw))[:2] == (1, "/create")
+        with pytest.raises(HTTPException):
+            await consume_step(session, raw)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ok",
+        "shared",
+        "disabled",
+        "incomplete",
+        "changed",
+        "stopped",
+        "revoked",
+        "wrong_market",
+        "secondary",
+    ],
+)
+async def test_game_delete_rechecks_lease_scope_and_authorization(db, mode):
+    import hashlib
+    import json
+
+    from fastapi import HTTPException
+
+    from apps.api.routers.mini_game import consume_step
+
+    factory, _ = db
+    await game_setup(factory)
+    raw = json.dumps(
+        {
+            "nonce": "test",
+            "job": "delete-job",
+            "action": "/deletion/execute",
+            "payload": {"account_id": 101, "issue_id": 10, "remote_configuration_id": "10"},
+        }
+    ).encode()
+    if mode == "secondary":
+        raw = raw.replace(b"101", b"102")
+    async with factory() as session:
+        await session.execute(
+            text("""update erp_compat_redemption_code_issues
+            set remote_deletion_state='DELETING',row_version=1 where id=10""")
+        )
+        await session.execute(
+            text("""insert into erp_compat_game_jobs
+            (id,task_id,batch_id,market_id,business_day,kind,total,state,issue_id,
+            request_hash,lease_until,account_id,running_account)
+            values ('delete-job',1,1,1,'2026-11-01','CLEANUP',2,
+            'RUNNING',10,:digest,'2099-01-01',101,101)"""),
+            {"digest": hashlib.sha256(raw).hexdigest()},
+        )
+        await session.execute(
+            text("""insert into erp_compat_game_cleanup
+            values (10,'delete-job','10','g1-0',0,'1101rajg1230')""")
+        )
+        if mode == "wrong_market":
+            await session.execute(
+                text("""update remote_accounts set source_id='m2',is_default=false
+                where id='account-1-0'""")
+            )
+        if mode == "secondary":
+            await session.execute(
+                text("""update erp_compat_game_jobs
+                set account_id=102,running_account=102 where id='delete-job'""")
+            )
+        if mode == "revoked":
+            await session.execute(
+                text("""update remote_account_capabilities set enabled=false
+                where account_id='account-1-0' and capability='ERP_REDEMPTION_DELETE'""")
+            )
+        if mode != "incomplete":
+            await session.execute(
+                text("""update erp_compat_game_days set state='COMPLETE'
+                where business_day='2026-11-01'""")
+            )
+        if mode == "disabled":
+            await session.execute(text("update erp_compat_game_schedules set auto_delete=false"))
+        if mode == "shared":
+            await session.execute(
+                text("""update erp_compat_redemption_code_issues
+                set reused_from_issue_id=10 where id=11""")
+            )
+        if mode == "changed":
+            await session.execute(
+                text("""update erp_compat_redemption_code_issues
+                set remote_group_key='another' where id=10""")
+            )
+        if mode == "stopped":
+            await session.execute(
+                text("""insert into erp_compat_audit_logs
+                values ('REDEMPTION_CODE_TASK','REDEMPTION_CREATION_STOPPED','1')""")
+            )
+        await session.commit()
+        if mode in ("ok", "secondary"):
+            assert (await consume_step(session, raw))[:2] == (1, "/deletion/execute")
+        with pytest.raises(HTTPException):
+            await consume_step(session, raw)
+
+
+def test_game_daily_full_capacity_uses_four_identical_pools():
+    from types import SimpleNamespace
+
+    from packages.domain.services.mini_game_daily import select_daily_groups
+
+    business_day = date(2026, 12, 15)
+    groups = [
+        SimpleNamespace(
+            source_id=f"m{source}",
+            configuration_id=str(i),
+            group_key=f"g{i}",
+            snapshot={
+                "claimDate": "2026-12-15",
+                "validFrom": "2026-12-15",
+                "validTo": "2026-12-15",
+                "redemptionType": "MINI_GAME",
+                "timezone": "Asia/Kolkata",
+                "codes": [f"1215rajg{i}"],
+            },
+        )
+        for source in range(4)
+        for i in range(1000, 6000)
+    ]
+    assert len(select_daily_groups(groups, business_day, 5000)) == 20000
+    groups[-1].snapshot["codes"] = ["1215rajg7000"]
+    with pytest.raises(service.ClaimError):
+        select_daily_groups(groups, business_day, 5000)
+
+
+async def test_game_parallel_read_uses_separate_leases_per_account(db, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from packages.domain.services import redemption_claim_worker as worker
+
+    factory, settings = db
+    await game_setup(factory)
+    async with factory() as session:
+        groups = await service.materialize_groups(session, 1)
+        ids = [g.id for g in groups if g.source_id == "m1"]
+        setting = await service.locked_schedule(session, 1, 1)
+        await service.queue_run(session, setting, 1, "manual")
+        await session.commit()
+    run_id, token, *_ = await claim_next(factory)
+    monkeypatch.setattr(
+        worker,
+        "decrypt_remote_account_credentials",
+        lambda *args, **kwargs: dict.fromkeys(("username", "password", "totp_secret"), "fixture"),
+    )
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    reading = set()
+
+    class Reader:
+        def __init__(self, **kwargs):
+            self.id = kwargs["account_id"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    async def fetch(adapter, grant, key, timezone, heartbeat):
+        reading.add(adapter.id)
+        if len(reading) == 2:
+            started.set()
+        await asyncio.wait_for(finish.wait(), timeout=8)
+        return SimpleNamespace(records=[], pages=1)
+
+    monkeypatch.setattr(worker, "RajAdminGiftCodeAdapter", Reader)
+    monkeypatch.setattr(worker, "fetch_claim_snapshot", fetch)
+    locks = {}
+    tasks = [
+        asyncio.create_task(
+            worker.read_group(
+                factory,
+                run_id,
+                token,
+                group_id,
+                1,
+                preferred_account_id=f"account-1-{i}",
+                account_locks=locks,
+                settings=settings,
+            )
+        )
+        for i, group_id in enumerate(ids)
+    ]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=6)
+        async with factory() as session:
+            for key in ("game:101", "game:102"):
+                assert not await worker.acquire_source(session, key, "other")
+    finally:
+        finish.set()
+        results = await asyncio.gather(*tasks)
+    assert {r.account_id for r in results} == {"account-1-0", "account-1-1"}
+    async with factory() as session:
+        for key in ("game:101", "game:102"):
+            assert await worker.acquire_source(session, key, "other")

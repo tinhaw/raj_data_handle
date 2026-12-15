@@ -117,8 +117,8 @@ public class RedemptionDeletionService {
   var d=tx().execute(s->{var i=issue(issueId);var row=deletions.findByOwnerIssueId(i.configurationOwner().getId()).orElseThrow(RedemptionDeletionService::changed);owned(row,issueId);return view(row);});
   if("KEPT".equals(d.status()))return d;
   if(!"UNKNOWN".equals(d.status()))throw ApiException.conflict("DELETE_KEEP_NOT_ALLOWED","仅可对结果待核对的旧删除请求明确保留；执行中或已删除配置不能放行。");
-  var current=recovery.deletionHoldSnapshot(issueId);
   var old=d.parameters();
+  var current=recovery.deletionHoldSnapshot(issueId,old.accountId());
   if(!Objects.equals(current.ownerId(),old.ownerId()) || !Objects.equals(current.accountId(),old.accountId())
       || !Objects.equals(current.marketId(),old.marketId()) || !Objects.equals(current.code(),old.code())
       || !current.sharedBatches().stream().map(RedemptionRecoveryService.BatchVersion::id).toList().equals(old.sharedBatches().stream().map(RedemptionRecoveryService.BatchVersion::id).toList()))throw changed();
@@ -126,7 +126,7 @@ public class RedemptionDeletionService {
   if(!"PRESENT".equals(remote.path("state").asText()) || !remote.path("fingerprint").asText().equals(d.remote().path("fingerprint").asText())
       || !remote.path("fingerprint").asText().matches("[a-f0-9]{64}"))
    throw ApiException.conflict("DELETE_KEEP_READBACK_MISMATCH","原配置的身份、参数或存在性已变化；仅保留只读核对，未解除删除保护。");
-  if(!current.equals(recovery.deletionHoldSnapshot(issueId)))throw changed();
+  if(!current.equals(recovery.deletionHoldSnapshot(issueId,old.accountId())))throw changed();
   var proof=remote.deepCopy();((com.fasterxml.jackson.databind.node.ObjectNode)proof).put("keepSnapshotFingerprint",snapshotFingerprint(current));
   return new View(d.id(),d.rowVersion(),d.status(),d.configurationId(),current,proof,"原配置仍存在且与旧确认指纹一致；确认旧请求已结束并决定保留后，才能解除业务阻断。旧删除记录和防重放保护保留。",d.observation());
  }
@@ -141,7 +141,7 @@ public class RedemptionDeletionService {
   return tx().execute(s->{lock(fresh.parameters());var d=em.find(RedemptionDeletion.class,fresh.id(),LockModeType.PESSIMISTIC_WRITE);em.refresh(d);
    if(kept(d))return view(d);
    if(!"UNKNOWN".equals(d.getStatus()) || !Objects.equals(d.getRowVersion(),request.rowVersion()))throw changed();
-   if(!fresh.parameters().equals(recovery.deletionHoldSnapshot(issueId)))throw changed();
+   if(!fresh.parameters().equals(recovery.deletionHoldSnapshot(issueId,fresh.parameters().accountId())))throw changed();
    var owner=issue(d.getOwnerIssueId());em.refresh(owner,LockModeType.PESSIMISTIC_WRITE);
    var related=new java.util.HashSet<>(issues.findRelatedBatchIds(owner.getId()));
    var approved=fresh.parameters().sharedBatches().stream().map(RedemptionRecoveryService.BatchVersion::id).collect(java.util.stream.Collectors.toSet());

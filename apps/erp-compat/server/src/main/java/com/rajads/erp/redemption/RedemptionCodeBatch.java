@@ -55,6 +55,10 @@ public class RedemptionCodeBatch {
     @Setter(lombok.AccessLevel.NONE)
     private boolean creationStopped;
 
+    @org.hibernate.annotations.Formula("exists (select 1 from erp_compat_game_schedules gs where gs.task_id = task_id)")
+    @Setter(lombok.AccessLevel.NONE)
+    private boolean backgroundGame;
+
     void requireCreationAllowed() {
         if (creationStopped) throw ApiException.conflict(
                 "REDEMPTION_CREATION_STOPPED", "任务已终止，不能继续创建、重试或重建配置。");

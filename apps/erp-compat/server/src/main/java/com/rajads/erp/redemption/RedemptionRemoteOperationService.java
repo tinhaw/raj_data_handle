@@ -493,11 +493,15 @@ public class RedemptionRemoteOperationService {
         RedemptionCodeIssue issue = requireIssue(issueId);
         RedemptionCodeBatch batch = requireRemoteBatch(issue);
         batch.requireCreationAllowed();
+        if (batch.isBackgroundGame() && MiniGameExecution.current()==null
+                && "PENDING_CREATION".equals(issue.getWorkflowStatus()))
+            throw ApiException.conflict("GAME_BACKGROUND", "本任务由后台创建，请使用后台任务的暂停或继续操作");
         if (RemoteConfigurationIds.needsReconciliation(issue)) throw RemoteConfigurationIds.unconfirmed(issue);
         if (recoveryRepository.countUnresolvedInTask(batch.getTaskId(), null) > 0)
             throw ApiException.conflict("RECOVERY_TASK_STOPPED", "本任务仍有重建结果待核对，已停止后续创建");
         // Enforce the queue stop on the server too, including sibling markets and stale browser tabs.
-        var receipts = issueRepository.findCreationReceiptsByTaskId(batch.getTaskId());
+        var receipts = batch.isBackgroundGame() ? issueRepository.gameReceiptExceptions(batch.getTaskId())
+                : issueRepository.findCreationReceiptsByTaskId(batch.getTaskId());
         if (receipts.stream().anyMatch(receipt -> RemoteConfigurationIds.isAwaitingReview(receipt.getError()))) {
             throw RemoteConfigurationIds.awaitingReview();
         }

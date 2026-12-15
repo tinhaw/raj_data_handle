@@ -33,9 +33,12 @@ public class CompatibilityRedemptionRemoteDirectory implements RedemptionRemoteD
 
     @Override
     public Account requireEnabled(Long id) {
-        CompatibilityRemoteRegistry.Connection connection = connection(id)
+        var execution = MiniGameExecution.current();
+        CompatibilityRemoteRegistry.Connection connection = connection(execution == null ? id : execution.accountId)
                 .orElseThrow(() -> ApiException.notFound("远端账号"));
-        requireCreateCapability(connection);
+        if (execution == null) requireCreateCapability(connection);
+        else if (!execution.permits(connection))
+            throw ApiException.forbidden("小游戏执行账号的盘口或操作授权已变化");
         if (!connection.enabled()) {
             throw ApiException.conflict("REMOTE_CONNECTION_DISABLED", "所选远端账号已停用，请选择其他可用账号");
         }
@@ -71,6 +74,15 @@ public class CompatibilityRedemptionRemoteDirectory implements RedemptionRemoteD
     }
 
     @Override
+    public java.util.List<Long> gameCreators(Long marketId) {
+        return registry().connections().stream()
+                .filter(c -> MiniGameExecution.eligible(c,marketId,"CREATE"))
+                .sorted(Comparator.comparing(CompatibilityRemoteRegistry.Connection::defaultAccount)
+                        .reversed().thenComparing(CompatibilityRemoteRegistry.Connection::id))
+                .map(CompatibilityRemoteRegistry.Connection::id).distinct().toList();
+    }
+
+    @Override
     public void requireCurrentTags(Long id, Collection<Long> requestedTagIds) {
         if (requestedTagIds == null || requestedTagIds.isEmpty()) return;
         CompatibilityRemoteRegistry.Connection connection = connection(id)
@@ -101,6 +113,7 @@ public class CompatibilityRedemptionRemoteDirectory implements RedemptionRemoteD
     }
 
     private CompatibilityRemoteRegistry registry() {
+        if (MiniGameExecution.current() != null) return MiniGameExecution.current().registry();
         HttpServletRequest request = currentRequest();
         Object cached = request.getAttribute(REGISTRY_ATTRIBUTE);
         if (cached instanceof CompatibilityRemoteRegistry registry) return registry;

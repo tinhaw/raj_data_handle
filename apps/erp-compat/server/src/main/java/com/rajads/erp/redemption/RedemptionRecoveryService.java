@@ -66,10 +66,10 @@ public class RedemptionRecoveryService {
     }
 
     /** Only the explicit KEEP flow may inspect a held identity; it does not authorize a remote write. */
-    Snapshot deletionHoldSnapshot(Long issueId) {
+    Snapshot deletionHoldSnapshot(Long issueId, Long originalAccountId) {
         return tx().execute(s -> { var target=issue(issueId);em.refresh(target);var owner=target.configurationOwner();em.refresh(owner);
             if (!RemoteConfigurationIds.isValid(owner.getRemoteConfigurationId())) throw changed();
-            return snapshot(target,owner); });
+            return snapshot(target,owner,originalAccountId); });
     }
 
     public View inspect(Long issueId, Long expectedVersion) { return inspect(issueId, null, expectedVersion); }
@@ -323,8 +323,17 @@ public class RedemptionRecoveryService {
     }
 
     private Snapshot snapshot(RedemptionCodeIssue target, RedemptionCodeIssue owner) {
+        return snapshot(target,owner,null);
+    }
+
+    private Snapshot snapshot(RedemptionCodeIssue target, RedemptionCodeIssue owner, Long heldAccount) {
         var b = batch(target.getBatchId()); em.refresh(b);
-        var account = directory.requireEnabled(b.getRemoteConnectionId());
+        // A held deletion belongs to the account in its durable approval. A cleanup
+        // account can have read/delete grants without a create grant.
+        var account = heldAccount != null && b.isBackgroundGame()
+                ? directory.find(heldAccount).filter(a -> a.enabled() && a.marketEnabled())
+                    .orElseThrow(this::changed)
+                : directory.requireEnabled(b.getRemoteConnectionId());
         if (!Objects.equals(account.marketId(), target.getRemoteMarketId()) || !Objects.equals(account.marketId(), owner.getRemoteMarketId())) throw changed();
         List<Long> labels = read(target.getRemoteLabelIdsJson() == null ? "[]" : target.getRemoteLabelIdsJson(), new TypeReference<List<Long>>() {});
         var shared = new ArrayList<BatchVersion>();

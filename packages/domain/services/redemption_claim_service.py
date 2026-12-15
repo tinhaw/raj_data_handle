@@ -84,10 +84,13 @@ async def task_projection(session: AsyncSession, task_id: int) -> tuple[dict, li
             await session.execute(
                 text("""
         SELECT i.id AS issue_id, i.batch_id, i.remote_market_id,
-               COALESCE(owner.remote_configuration_id, i.remote_configuration_id) AS remote_configuration_id,
-               COALESCE(owner.remote_group_key, i.remote_group_key) AS remote_group_key, i.tier_name, i.claim_date, i.min_deposit_amount,
+               COALESCE(owner.remote_configuration_id, i.remote_configuration_id)
+                   AS remote_configuration_id,
+               COALESCE(owner.remote_group_key, i.remote_group_key)
+                   AS remote_group_key, i.tier_name, i.claim_date, i.min_deposit_amount,
                i.bonus_amount, i.bonus_max_amount, i.remote_label_ids_json,
-               COALESCE(owner.redemption_code, i.redemption_code) AS redemption_code,
+               COALESCE(owner.redemption_code, i.redemption_code, NULLIF(i.game_code, ''))
+                   AS redemption_code,
                b.remote_connection_id, b.redemption_type, b.lookback_days,
                b.valid_from_day_offset, b.valid_to_day_offset, c.name AS campaign_name
         FROM erp_compat_redemption_code_issues i
@@ -134,7 +137,8 @@ async def projected_groups(
         await session.execute(
             text("""
         SELECT i.id AS issue_id, codes.code FROM erp_compat_redemption_code_issues i
-        JOIN erp_compat_redemption_issue_codes codes ON codes.issue_id=COALESCE(i.reused_from_issue_id,i.id)
+        JOIN erp_compat_redemption_issue_codes codes
+            ON codes.issue_id=COALESCE(i.reused_from_issue_id,i.id)
         JOIN erp_compat_redemption_code_batches b ON b.id=i.batch_id
         WHERE b.task_id=:id ORDER BY i.id, codes.code_index
     """),
@@ -154,6 +158,7 @@ async def projected_groups(
         for g in persisted
         if g.group_key or (g.issue_id, g.configuration_id, g.group_key) in identities
     ]
+    indexed = {(g.issue_id, g.configuration_id, g.group_key): g for g in persisted}
     for row in rows:
         source_id = mappings.get(row["remote_market_id"], f"unmapped:{row['remote_market_id']}")
         source = sources.get(source_id)
@@ -167,15 +172,8 @@ async def projected_groups(
             "redemptionType": row["redemption_type"],
             "lookbackDays": row["lookback_days"],
         }
-        existing = next(
-            (
-                g
-                for g in persisted
-                if g.issue_id == row["issue_id"]
-                and g.configuration_id == row["remote_configuration_id"]
-                and g.group_key == row["remote_group_key"]
-            ),
-            None,
+        existing = indexed.get(
+            (row["issue_id"], row["remote_configuration_id"], row["remote_group_key"])
         )
         if existing:
             existing.inventory_codes = by_issue[row["issue_id"]] or existing.snapshot["codes"]
@@ -213,19 +211,29 @@ async def projected_groups(
 
 async def materialize_groups(session: AsyncSession, task_id: int) -> list[RedemptionClaimGroup]:
     _, groups = await projected_groups(session, task_id)
+    pending = defaultdict(set)
+    for group in groups:
+        if group.id.startswith("pending:") and group.group_key:
+            keys = pending[group.source_id]
+            if group.group_key in keys:
+                raise ClaimError("远端兑换码组在任务内重复绑定，请核对配置。")
+            keys.add(group.group_key)
+    for source_id, keys in pending.items():
+        values = list(keys)
+        for i in range(0, len(values), 500):
+            if await session.scalar(
+                select(RedemptionClaimGroup.id)
+                .where(
+                    RedemptionClaimGroup.source_id == source_id,
+                    RedemptionClaimGroup.group_key.in_(values[i : i + 500]),
+                )
+                .limit(1)
+            ):
+                raise ClaimError("远端兑换码组已绑定其他配置，请先核对任务归属。")
     for group in groups:
         if not group.id.startswith("pending:") and hasattr(group, "inventory_codes"):
             group.snapshot = {**group.snapshot, "codes": group.inventory_codes}
         if group.id.startswith("pending:"):
-            if group.group_key:
-                duplicate = await session.scalar(
-                    select(RedemptionClaimGroup).where(
-                        RedemptionClaimGroup.source_id == group.source_id,
-                        RedemptionClaimGroup.group_key == group.group_key,
-                    )
-                )
-                if duplicate:
-                    raise ClaimError("远端兑换码组已绑定其他配置，请先核对任务归属。")
             group.id = new_uuid()
             session.add(group)
     await session.flush()
@@ -269,6 +277,11 @@ def cell(
 ) -> dict:
     if all(is_future(g, value, now) for g in groups):
         return {"count": None, "state": "future", "complete": False}
+    groups = [
+        g
+        for g in groups
+        if g.snapshot.get("redemptionType") != "MINI_GAME" or day(g.snapshot["claimDate"]) == value
+    ]
     groups = [
         g
         for g in groups
@@ -333,7 +346,9 @@ async def summary(
                 func.sum(RedemptionClaimDaily.count),
             )
             .where(
-                RedemptionClaimDaily.group_id.in_([g.id for g in groups]),
+                RedemptionClaimDaily.group_id.in_(
+                    select(RedemptionClaimGroup.id).where(RedemptionClaimGroup.task_id == task_id)
+                ),
                 RedemptionClaimDaily.claim_date.between(start, end),
             )
             .group_by(RedemptionClaimDaily.group_id, RedemptionClaimDaily.claim_date)
@@ -406,7 +421,12 @@ async def code_details(
             select(
                 RedemptionClaimDaily.group_id, RedemptionClaimDaily.code, RedemptionClaimDaily.count
             ).where(
-                RedemptionClaimDaily.group_id.in_([g.id for g in selected]),
+                RedemptionClaimDaily.group_id.in_(
+                    select(RedemptionClaimGroup.id).where(
+                        RedemptionClaimGroup.task_id == task_id,
+                        RedemptionClaimGroup.column_key == column_key,
+                    )
+                ),
                 RedemptionClaimDaily.claim_date == value,
             )
         )
@@ -415,6 +435,11 @@ async def code_details(
     for group_id, code, count in values:
         all_counts[group_id][code] = count
     for group in selected:
+        if (
+            group.snapshot.get("redemptionType") == "MINI_GAME"
+            and day(group.snapshot["claimDate"]) != value
+        ):
+            continue
         by_code = all_counts[group.id]
         for code in sorted(set(known_codes(group)) | set(by_code)):
             rows.append(
@@ -586,6 +611,10 @@ async def save_schedule(
     interval: int,
     version: int,
 ) -> dict:
+    if await session.scalar(
+        text("select 1 from erp_compat_game_schedules where task_id=:id"), {"id": task_id}
+    ):
+        raise ClaimError("小游戏使用每日统计设置。")
     if interval not in INTERVALS:
         raise ClaimError("不支持的领取统计同步间隔。", 422)
     await authorize(session, actor, sync=True)

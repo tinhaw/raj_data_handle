@@ -20,7 +20,8 @@ final class MiniGameCodes {
 
     record Draft(@NotNull LocalDate from, @NotNull LocalDate to, @Min(1) @Max(5000) int dailyCount,
                  @NotNull @Size(min=4, max=4) Set<@NotNull @Positive Long> marketIds, boolean checkRemote) {}
-    record Preview(Map<LocalDate, List<String>> codes, RedemptionDuplicateCheckService.Result check) {}
+    record Preview(Map<LocalDate, List<String>> codes, RedemptionDuplicateCheckService.Result check,
+                   Map<Long,Integer> creatorCounts) {}
     record Create(@NotNull @Size(min=4, max=4) List<@NotNull @Valid CodeGroupCreateRequest> groups,
                   @Min(1) @Max(5000) int dailyCount,
                   @NotEmpty @Size(max=366) Map<LocalDate, @NotEmpty @Size(max=5000) List<@NotNull String>> codes) {}

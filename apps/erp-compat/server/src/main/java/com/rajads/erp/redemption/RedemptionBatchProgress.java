@@ -14,7 +14,8 @@ public class RedemptionBatchProgress {
         // A pending, unlinked row guarantees this batch cannot advance. Avoid materializing
         // thousands of siblings after each receipt and each reward check.
         if (batch.getRedemptionType() == RedemptionCodeType.MINI_GAME && "CREATING".equals(batch.getStatus())
-                && issues.existsByBatchIdAndWorkflowStatusAndReusedFromIssueIsNull(batch.getId(), "PENDING_CREATION")) return;
+                && (issues.existsByBatchIdAndWorkflowStatusAndReusedFromIssueIsNull(batch.getId(), "PENDING_CREATION")
+                    || issues.existsByBatchIdAndRemoteDeletionStateIsNotNull(batch.getId()))) return;
         var rows = issues.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.getId());
         if (rows.stream().anyMatch(i -> RedemptionRewardCheck.PENDING.contains(i.getEffectiveWorkflowStatus()))) {
             if (!"CREATING".equals(batch.getStatus())) { batch.setStatus("CREATING"); batches.save(batch); }

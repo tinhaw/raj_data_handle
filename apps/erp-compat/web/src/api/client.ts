@@ -571,6 +571,7 @@ function normalizeRedemptionBatch(raw: unknown): RedemptionCodeBatch {
   return {
     id: value.id as string | number,
     taskId: value.taskId as string | number | undefined,
+    backgroundGame: value.backgroundGame === true,
     taskNumber: value.taskNumber ? String(value.taskNumber) : undefined,
     subtaskNumber: value.subtaskNumber ? String(value.subtaskNumber) : undefined,
     operatorUsername: value.operatorUsername ? String(value.operatorUsername) : undefined,
@@ -871,8 +872,14 @@ export const api = {
     get: async (id: string | number) => normalizeRedemptionCampaign(await request<unknown>(() => apiClient.get(`/redemption-campaigns/${id}`))),
     create: async (campaign: Partial<RedemptionCampaign>) => normalizeRedemptionCampaign(await request<unknown>(() => apiClient.post('/redemption-campaigns', redemptionCampaignRequest(campaign)))),
     previewGame: (from: string, to: string, dailyCount: number, marketIds: Array<string | number>, checkRemote: boolean) =>
-      request<{ codes: Record<string, string[]>; check: RedemptionDuplicateResult }>(() => apiClient.post('/redemption-campaigns/groups/mini-game/preview',
+      request<{ codes: Record<string, string[]>; creatorCounts: Record<string, number>; check: RedemptionDuplicateResult }>(() => apiClient.post('/redemption-campaigns/groups/mini-game/preview',
         { from, to, dailyCount, marketIds, checkRemote }, { timeout: checkRemote ? 420_000 : 60_000 })),
+    startGame: (groups: RedemptionCodeGroupInput[], dailyCount: number, codes: Record<string, string[]>, dailyTime: string, autoDelete: boolean, cleanupConfirmed: boolean) =>
+      request<number>(() => apiClient.post('/redemption-campaigns/groups/mini-game/background',
+        { plan: { groups, dailyCount, codes }, dailyTime, autoDelete, cleanupConfirmed }, { timeout: 180_000 })),
+    gameJobs: (id: string | number) => request<GameJobs>(() => apiClient.get('/redemption-campaigns/tasks/' + id + '/game-jobs')),
+    gameControl: (id: string | number, command: 'pause' | 'resume' | 'settings' | 'retry-stats' | 'resume-cleanup', payload?: object) =>
+      request<void>(() => apiClient.post('/redemption-campaigns/tasks/' + id + '/game-jobs/' + command, payload)),
     createGame: (groups: RedemptionCodeGroupInput[], dailyCount: number, codes: Record<string, string[]>) =>
       request<Array<string | number>>(() => apiClient.post('/redemption-campaigns/groups/mini-game', { groups, dailyCount, codes }, { timeout: 180_000 })),
     createGameStep: (issueId: string | number) =>
@@ -999,4 +1006,11 @@ export const api = {
 
 export function isServiceUnavailable(error: unknown) {
   return error instanceof ApiError && (!error.status || error.status >= 500)
+}
+
+export interface GameJobs {
+  managed: boolean
+  schedule: { daily_time: string; authorized: boolean; auto_delete: boolean; paused: boolean; revision: number }
+  days: Array<{ business_day: string; state: string; claims: number | null; users_count: number | null }>
+  jobs: Array<{ batch_id: number; market_id: number; account_id: number; kind: string; business_day: string; total: number; processed: number; skipped: number; state: string; reason?: string; issue_id?: number }>
 }

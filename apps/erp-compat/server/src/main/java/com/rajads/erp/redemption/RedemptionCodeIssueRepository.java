@@ -27,6 +27,20 @@ public interface RedemptionCodeIssueRepository extends JpaRepository<RedemptionC
             + "or i.remoteCreateReceiptId is not null or i.remoteError is not null)")
     List<CreationReceipt> findCreationReceiptsByTaskId(@Param("taskId") Long taskId);
 
+    // A normal numeric receipt is already valid. Return only exceptions to the full
+    // Java validator instead of sending thousands of verified IDs on every step.
+    @Query(value = """
+        select i.remote_configuration_id as "configurationId", i.remote_reference_id as "referenceId",
+               i.remote_create_receipt_id as "receiptId", i.remote_error as "error"
+        from erp_compat_redemption_code_issues i
+        join erp_compat_redemption_code_batches b on i.batch_id=b.id
+        where b.task_id=:taskId and (i.remote_error is not null
+            or i.remote_configuration_id !~ '^[1-9][0-9]{0,254}$'
+            or i.remote_reference_id !~ '^[1-9][0-9]{0,254}$'
+            or i.remote_create_receipt_id !~ '^[1-9][0-9]{0,254}$')
+        """,nativeQuery=true)
+    List<CreationReceipt> gameReceiptExceptions(@Param("taskId") Long taskId);
+
     interface CampaignCount {
         Long getCampaignId();
         long getTotal();
@@ -66,6 +80,7 @@ public interface RedemptionCodeIssueRepository extends JpaRepository<RedemptionC
     @Query("select i.id from RedemptionCodeIssue i where i.id = :ownerId or i.reusedFromIssue.id = :ownerId order by i.id")
     List<Long> findRelatedIssueIds(@Param("ownerId") Long ownerId);
 
+    boolean existsByBatchIdAndRemoteDeletionStateIsNotNull(Long batchId);
     boolean existsByReusedFromIssueId(Long issueId);
 
     @Query("select count(i) from RedemptionCodeIssue i, RedemptionCodeBatch b "

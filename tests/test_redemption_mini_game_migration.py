@@ -74,3 +74,31 @@ def test_rajg_upgrade_preserves_original_codes_and_allows_same_number(game_datab
         assert db.execute(f"select game_code from {table} where id=3").fetchone() == (
             "1101raj3000",
         )
+
+
+def test_game_jobs_require_fresh_authorization_and_single_account_lease(game_database):
+    config, path = game_database
+    command.upgrade(config, "20261215_0065")
+    with sqlite3.connect(path) as db:
+        rows = db.execute("select * from erp_compat_redemption_code_issues order by id").fetchall()
+    command.upgrade(config, "20261215_0066")
+    with sqlite3.connect(path) as db:
+        assert (
+            db.execute("select * from erp_compat_redemption_code_issues order by id").fetchall()
+            == rows
+        )
+        assert not db.execute("select * from erp_compat_game_schedules").fetchall()
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("""insert into erp_compat_game_schedules
+                (task_id,actor_id,daily_time,daily_count,auto_delete)
+                values (1,2,'00:00',5,true)""")
+        db.execute("""insert into erp_compat_game_schedules
+            (task_id,actor_id,daily_time,daily_count,auto_delete)
+            values (1,2,'00:00',5,false)""")
+        insert = """insert into erp_compat_game_jobs
+            (id,task_id,batch_id,market_id,business_day,kind,total,state,account_id,running_account)
+            values (?,1,?,1,'2026-12-15','CREATE',5,'RUNNING',1,1)"""
+        db.execute(insert, ("a", 1))
+        db.execute(insert.replace("1,1)", "2,2)"), ("another-account", 1))
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(insert, ("b", 2))

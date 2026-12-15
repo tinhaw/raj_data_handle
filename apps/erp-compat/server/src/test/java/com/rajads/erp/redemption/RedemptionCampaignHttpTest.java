@@ -178,6 +178,108 @@ class RedemptionCampaignHttpTest {
         return marketId;
     }
 
+    @Autowired private MiniGameJobs gameJobs;
+    @Autowired private org.springframework.jdbc.core.JdbcTemplate jdbc;
+    @Autowired private RedemptionRemoteOperationService operations;
+    @Autowired private RedemptionDeletionService deletions;
+    @Autowired private RedemptionCodeBatchRepository batches;
+
+    @Test
+    void backgroundGameReservesOneLanePerMarketAndDoesNotReplayUncertainWrites() throws Exception {
+        var session = login();
+        var ids = new java.util.ArrayList<Long>();
+        for (int i=11;i<=14;i++) ids.add(gameMarket(session,i));
+        var request = objectMapper.createObjectNode().put("dailyCount", 2);
+        request.putObject("codes").putArray("2026-12-15").add("1215rajg1234").add("1215rajg6789");
+        var groups = request.putArray("groups");
+        for (var id : ids) {
+            groups.add(objectMapper.readTree("""
+                {"code":"bg_game_%d","name":"小游戏","claimDateFrom":"2026-12-15","claimDateTo":"2026-12-15","lookbackDays":7,
+                 "tiers":[{"displayName":"全部用户","minDepositAmount":0,"bonusAmount":1,"bonusMaxAmount":3,"sortOrder":1}],
+                 "remoteMarketId":%d,"redemptionType":"MINI_GAME","tierUserTypes":["ALL_USERS"],"tierLabelIds":[[]],
+                 "exportGroupKey":"GAME_BACKGROUND","remoteOptions":{"publishEnvironment":"test","flowTimes":5,"creationIntervalSeconds":5,
+                 "keyNumber":1,"singleUserLimit":1,"singleKeyLimit":1,"requireBindBankCard":false,"requireBindPhone":true,
+                 "checkUuid":true,"uuidRewardLimit":1,"checkLoginIp":true,"loginIpRewardLimit":1,
+                 "checkRegisterIp":true,"registerIpRewardLimit":1}}
+                """.formatted(id,id)));
+        }
+        var plan = objectMapper.treeToValue(request, MiniGameCodes.Create.class);
+        var actor = new com.rajads.erp.identity.AuthUser(1L, "game-operator", "", "Game", true, false,
+                java.util.Set.of(), java.util.Set.of("REDEMPTION_MANAGE","REDEMPTION_GENERATE","REDEMPTION_VIEW","REDEMPTION_STATS_SYNC"));
+        var security = org.springframework.security.core.context.SecurityContextHolder.getContext();
+        security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                actor,null,actor.getAuthorities()));
+        var worker = new MiniGameWorker(jdbc, transactionTemplate.getTransactionManager(),operations,
+                deletions,issueRepository,batches,null);
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> gameJobs.start(
+                    new MiniGameJobs.Start(plan,"00:00",true,false))).isInstanceOf(ApiException.class);
+            long taskId = gameJobs.start(new MiniGameJobs.Start(plan,"00:00",true,true));
+            assertThat(gameJobs.status(taskId).get("managed")).isEqualTo(true);
+            gameJobs.control(taskId,"pause");
+            assertThat(transactionTemplate.execute(s -> worker.claim()) == null).isTrue();
+            gameJobs.control(taskId,"resume");
+            var jobs = new java.util.ArrayList<MiniGameWorker.Job>();
+            for (int i=0;i<4;i++) jobs.add(transactionTemplate.execute(s -> worker.claim()));
+            assertThat(jobs).doesNotContainNull().extracting(MiniGameWorker.Job::batch).doesNotHaveDuplicates();
+            assertThat(transactionTemplate.execute(s -> worker.claim()) == null).isTrue();
+            var first = jobs.getFirst();
+            assertThat(batches.findById(first.batch()).orElseThrow().isBackgroundGame()).isTrue();
+            assertThat(issueRepository.gameReceiptExceptions(taskId)).isEmpty();
+            jdbc.update("update erp_compat_redemption_code_issues set workflow_status='CREATING_REMOTE' where batch_id=?",first.batch());
+            worker.execute(first);
+            assertThat(jdbc.queryForObject("select state from erp_compat_game_jobs where id=?",String.class,first.id())).isEqualTo("BLOCKED");
+            verify(remoteGiftCodeBackendClient,org.mockito.Mockito.never()).create(any(),any());
+            var second = jobs.get(1);
+            when(remoteGiftCodeBackendClient.create(any(),any()))
+                .thenReturn(new RemoteGiftCodeBackendClient.CreatedConfiguration("39888", "game-bg"));
+            when(remoteGiftCodeBackendClient.findGroupKey(any(),any(),any())).thenReturn("game-bg");
+            worker.execute(second);
+            assertThat(jdbc.queryForObject("select processed from erp_compat_game_jobs where id=?",Integer.class,second.id())).isEqualTo(1);
+            assertThat(issueRepository.gameReceiptExceptions(taskId)).isEmpty();
+            var target = issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(second.batch()).stream()
+                    .filter(i -> "39888".equals(i.getRemoteConfigurationId())).findFirst().orElseThrow();
+            var repo = org.mockito.Mockito.mock(RedemptionCodeIssueRepository.class);
+            var delete = org.mockito.Mockito.mock(RedemptionDeletionService.class);
+            var cleanup = new MiniGameWorker(jdbc, transactionTemplate.getTransactionManager(), operations,delete,repo,batches,null);
+            // Use a past business day regardless of the test machine clock.
+            target.setClaimDate(java.time.LocalDate.of(2020,12,15));
+            var job = new MiniGameWorker.Job(second.id(),second.batch(),1L,"CLEANUP",target.getClaimDate(),0,"unused",second.account(),second.market());
+            when(repo.existsByReusedFromIssueId(target.getId())).thenReturn(true);
+            assertThat(cleanup.cleanup(job,target)).isTrue();
+            org.mockito.Mockito.verifyNoInteractions(delete);
+            when(repo.existsByReusedFromIssueId(target.getId())).thenReturn(false);
+            jdbc.update("""
+                insert into erp_compat_game_cleanup(issue_id,job_id,configuration_id,group_key,issue_version,game_code)
+                values(?,?,'39888','game-bg',?,?)
+                """,target.getId(),job.id(),target.getRowVersion(),target.getGameCode());
+            var snap = org.mockito.Mockito.mock(RedemptionRecoveryService.Snapshot.class);
+            when(snap.ownerId()).thenReturn(target.getId());
+            when(snap.issueVersion()).thenReturn(target.getRowVersion());
+            when(snap.code()).thenReturn(target.getGameCode());
+            when(snap.linkedIssueIds()).thenReturn(List.of(target.getId()));
+            when(snap.sharedBatches()).thenReturn(List.of(new RedemptionRecoveryService.BatchVersion(second.batch(),1L)));
+            var remote = objectMapper.createObjectNode().put("giftCode",target.getGameCode()).put("groupKey","game-bg");
+            when(delete.preview(target.getId(),target.getRowVersion())).thenReturn(
+                    new RedemptionDeletionService.View(1L,1L,"CHECKED","39888",snap,remote,null,null));
+            when(delete.confirm(any(),any())).thenReturn(
+                    new RedemptionDeletionService.View(1L,2L,"DELETED","39888",snap,remote,null,null));
+            assertThat(cleanup.cleanup(job,target)).isFalse();
+            verify(delete).confirm(target.getId(),new RedemptionDeletionService.Confirm(1L,1L,true,"39888",false));
+            target.setRemoteDeletionState("UNKNOWN");
+            final var held = job;
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> cleanup.cleanup(held,target)).isInstanceOf(ApiException.class);
+            verify(delete).confirm(any(),any());
+            cleanup.close();
+            gameJobs.settings(taskId,new MiniGameJobs.Settings("00:30",false,0));
+            assertThat(jdbc.queryForObject("select auto_delete from erp_compat_game_schedules where task_id=?",Boolean.class,taskId)).isFalse();
+            jdbc.update("update erp_compat_game_jobs set state='CANCELLED' where task_id=?",taskId);
+        } finally {
+            worker.close();
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+        }
+    }
+
     @Test
     void gameDrawCreatesOneFourMarketTaskAndOnlyExportsMatchingImportedCodes() throws Exception {
         var session = login();
