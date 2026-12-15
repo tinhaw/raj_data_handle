@@ -14,12 +14,14 @@ public enum RedemptionCodeType {
     /** Use daily-recharge tags from the day before the claim date. */
     PREVIOUS_DAY_DEPOSIT,
     /** Agent-facing code groups use the compact agent workbook and name format. */
-    AGENT;
+    AGENT,
+    TG_DELIVERY,
+    MINI_GAME;
 
     private static final DateTimeFormatter CLAIM_MONTH_DAY = DateTimeFormatter.ofPattern("MMdd", Locale.ROOT);
 
     boolean usesSpecialCode() {
-        return this == SEVEN_DAY_DEPOSIT || this == PREVIOUS_DAY_DEPOSIT;
+        return this == MINI_GAME || this == SEVEN_DAY_DEPOSIT || this == PREVIOUS_DAY_DEPOSIT;
     }
 
     String specialCode(LocalDate claimDate, BigDecimal minDeposit) {
@@ -35,7 +37,8 @@ public enum RedemptionCodeType {
         String suffix = switch (this) {
             case SEVEN_DAY_DEPOSIT -> "raj7days" + depositSuffix;
             case PREVIOUS_DAY_DEPOSIT -> "raj" + (amount.signum() == 0 ? "free" : depositSuffix);
-            case AGENT -> throw new IllegalStateException("Agent groups use ordinary codes");
+            case MINI_GAME -> throw new IllegalStateException("Mini-game codes require the persisted issue");
+            case AGENT, TG_DELIVERY -> throw new IllegalStateException("This group uses ordinary codes");
         };
         return claimDate.format(CLAIM_MONTH_DAY) + suffix;
     }

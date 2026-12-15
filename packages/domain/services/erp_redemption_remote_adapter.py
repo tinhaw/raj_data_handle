@@ -33,6 +33,7 @@ class RemoteCreationOptions:
     login_ip_reward_limit: int
     check_register_ip: bool
     register_ip_reward_limit: int
+    refresh_daily: bool = False
 
 
 @dataclass(frozen=True, slots=True)

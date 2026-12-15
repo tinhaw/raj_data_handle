@@ -11,6 +11,10 @@ public class RedemptionBatchProgress {
     private final RedemptionCodeBatchRepository batches;
 
     public void refresh(RedemptionCodeBatch batch) {
+        // A pending, unlinked row guarantees this batch cannot advance. Avoid materializing
+        // thousands of siblings after each receipt and each reward check.
+        if (batch.getRedemptionType() == RedemptionCodeType.MINI_GAME && "CREATING".equals(batch.getStatus())
+                && issues.existsByBatchIdAndWorkflowStatusAndReusedFromIssueIsNull(batch.getId(), "PENDING_CREATION")) return;
         var rows = issues.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.getId());
         if (rows.stream().anyMatch(i -> RedemptionRewardCheck.PENDING.contains(i.getEffectiveWorkflowStatus()))) {
             if (!"CREATING".equals(batch.getStatus())) { batch.setStatus("CREATING"); batches.save(batch); }
@@ -29,6 +33,16 @@ public class RedemptionBatchProgress {
                 || rows.stream().noneMatch(i -> "CREATED".equals(i.getEffectiveWorkflowStatus()))) status = "PUBLISHED";
         else status = "READY_TO_PUBLISH";
         if (!status.equals(batch.getStatus())) { batch.setStatus(status); batches.save(batch); }
+    }
+
+    public void refreshPublished(RedemptionCodeBatch batch, java.util.List<RedemptionCodeIssue> owners) {
+        if (batch.getRedemptionType() != RedemptionCodeType.MINI_GAME
+                || owners.stream().anyMatch(i -> !batch.getId().equals(i.getBatchId()))) {
+            owners.forEach(i -> refreshRelated(i.getId()));
+            return;
+        }
+        refresh(batch);
+        for (Long id : issues.findReferencingBatchIds(batch.getId())) batches.findById(id).ifPresent(this::refresh);
     }
 
     public void refreshRelated(Long ownerId) {

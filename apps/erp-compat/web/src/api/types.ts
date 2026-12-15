@@ -271,7 +271,7 @@ export type RedemptionCampaignStatus = 'DRAFT' | 'ACTIVE' | 'ARCHIVED'
 export type RedemptionCodeState = 'PENDING' | 'GENERATED' | 'FAILED'
 export type RedemptionWorkflowStatus = 'REWARD_CHECK_REQUIRED' | 'REWARD_CONFIRM_REQUIRED' | 'REMOTE_DELETE_PENDING' | 'REMOTE_DELETED' | 'RECOVERY_REQUIRED' | 'PENDING_CREATION' | 'CREATING_REMOTE' | 'CREATED' | 'PUBLISHED' | 'CODE_IMPORTED' | 'FAILED'
 export type RedemptionBatchStatus = 'CREATING' | 'READY_TO_PUBLISH' | 'PUBLISHED' | 'COMPLETED'
-export type RedemptionCodeType = 'SEVEN_DAY_DEPOSIT' | 'PREVIOUS_DAY_DEPOSIT' | 'AGENT'
+export type RedemptionCodeType = 'SEVEN_DAY_DEPOSIT' | 'PREVIOUS_DAY_DEPOSIT' | 'AGENT' | 'TG_DELIVERY' | 'MINI_GAME'
 export type RedemptionCodeNaming = 'ORIGINAL' | 'TEN_K'
 
 export interface RedemptionCampaignTier {

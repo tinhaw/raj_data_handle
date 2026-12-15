@@ -53,6 +53,9 @@ type CodeGroupUserType = 'ALL_USERS' | 'LABEL_USERS'
 type ValidityMode = 'CLAIM_DAY' | 'CUSTOM_OFFSETS'
 
 interface CodeGroupForm {
+  gameDailyCount: number
+  gameMin?: number
+  gameMax?: number
   dateRange: [string, string]
   validityMode: ValidityMode
   validFromDayOffset: number
@@ -307,7 +310,7 @@ const codeGroupTaskColumns: Columns<CodeGroupTask> = [
   { key: 'market', dataKey: 'id', title: '盘口', width: 150 },
   { key: 'status', dataKey: 'id', title: '发布 / 兑换码状态', width: 200, align: 'center' },
   { key: 'labels', dataKey: 'id', title: '用户类型 / 标签 ID', width: 240 },
-  { key: 'redemptionType', dataKey: 'id', title: '兑换码类型', width: 128 },
+  { key: 'redemptionType', dataKey: 'id', title: '业务模板', width: 128 },
   { key: 'singleKeyLimit', dataKey: 'id', title: '单兑换码领取次数', width: 160, align: 'center' },
   { key: 'tiers', dataKey: 'id', title: '充值档位 · 兑换金额', width: 250 },
   { key: 'progress', dataKey: 'id', title: '生成进度', width: 180 },
@@ -382,7 +385,7 @@ function marketIdentities(marketId?: string | number) {
 const selectedRemoteConnection = computed(() => remoteConnectionForMarket(form.value.remoteMarketId))
 const selectedMarketIdentities = computed(() => marketIdentities(form.value.remoteMarketId))
 const isRajWinMarket = computed(() => selectedMarketIdentities.value.some((value) => value === 'rajwin'))
-const usesSpecialCode = computed(() => form.value.redemptionType === 'SEVEN_DAY_DEPOSIT'
+const usesSpecialCode = computed(() => isMiniGame() || form.value.redemptionType === 'SEVEN_DAY_DEPOSIT'
   || form.value.redemptionType === 'PREVIOUS_DAY_DEPOSIT')
 const codesPerGroup = computed(() => usesSpecialCode.value ? 1 : form.value.remoteOptions.keyNumber)
 
@@ -453,8 +456,24 @@ function previousDayTiers(): CodeGroupTierDraft[] {
 
 function isPreviousDayDeposit() { return form.value.redemptionType === 'PREVIOUS_DAY_DEPOSIT' }
 function isAgentCodeGroup() { return form.value.redemptionType === 'AGENT' }
+function isMiniGame() { return form.value.redemptionType === 'MINI_GAME' }
+const gameProgress = ref('')
+const pauseGame = ref(false)
+let gamePlan: Record<string, string[]> = {}
+let previousOptions: RedemptionRemoteCreationOptions | undefined
+let datesEdited = false
+function gameCreationSummary() {
+  const total = expectedTaskCount()
+  const minutes = Math.ceil(total * form.value.remoteOptions.creationIntervalSeconds / 60)
+  const estimate = minutes >= 60 ? Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分钟' : minutes + ' 分钟'
+  return '四个盘口每天共用 ' + form.value.gameDailyCount + ' 个码，合计 ' + total / 4 + ' 个不同码，串行创建 ' + total +
+    ' 条远端配置。每码每盘口限领一次，仅兑换日当天有效。按当前间隔估算约需 ' + estimate + '，实际可能更久。请保持页面打开，可暂停后继续。'
+}
+function isTgDelivery() { return form.value.redemptionType === 'TG_DELIVERY' }
 function isAllUsersTier(tier: CodeGroupTierDraft) { return tier.userType === 'ALL_USERS' }
 function redemptionTypeLabel(type: RedemptionCodeType) {
+  if (type === 'MINI_GAME') return '小游戏'
+  if (type === 'TG_DELIVERY') return 'TG投放专用'
   if (type === 'AGENT') return '代理'
   return type === 'PREVIOUS_DAY_DEPOSIT' ? '日充值' : '近 7 天充值'
 }
@@ -468,6 +487,7 @@ const specialCodeExample = computed(() => {
 function newCodeGroupForm(): CodeGroupForm {
   const range = futureRange(7)
   return {
+    gameDailyCount: 1,
     dateRange: range,
     validityMode: 'CLAIM_DAY',
     validFromDayOffset: 0,
@@ -540,6 +560,16 @@ async function activateMarket(marketId?: string | number) {
 }
 
 async function ensureSelectedMarketDrafts() {
+  if (isMiniGame()) {
+    for (const id of form.value.remoteMarketIds) {
+      marketTierDrafts.value[marketKey(id)] = {
+        tiers: [{ userType: 'ALL_USERS', displayName: '全部用户', minDepositAmount: 0, labelIds: [],
+          bonusAmount: form.value.gameMin!, bonusMaxAmount: form.value.gameMax! }],
+        remoteTags: [], remoteTagsLoaded: false,
+      }
+    }
+    return
+  }
   const currentMarketId = form.value.remoteMarketId
   for (const marketId of form.value.remoteMarketIds) await activateMarket(marketId)
   if (currentMarketId !== undefined && form.value.remoteMarketIds.some((marketId) => String(marketId) === String(currentMarketId))) {
@@ -609,6 +639,7 @@ function expectedTaskCount() {
   const [from, to] = form.value.dateRange || []
   if (!from || !to || to < from) return 0
   const days = Math.round((new Date(`${to}T12:00:00`).getTime() - new Date(`${from}T12:00:00`).getTime()) / 86_400_000) + 1
+  if (isMiniGame()) return days * form.value.gameDailyCount * form.value.remoteMarketIds.length
   return form.value.remoteMarketIds.reduce<number>((total, marketId) => total + (marketTierDrafts.value[marketKey(marketId)]?.tiers.length || 0) * days, 0)
 }
 function isProcessing(row: CodeGroupRow) { return processingGroupIds.value.has(groupKey(row.detail.batch.id)) }
@@ -1105,6 +1136,8 @@ async function loadCodeGroups() {
 }
 
 async function openCodeGroupDialog() {
+  previousOptions = undefined
+  datesEdited = false
   form.value = newCodeGroupForm()
   marketTierDrafts.value = {}
   activeMarketTab.value = ''
@@ -1118,6 +1151,11 @@ async function openCodeGroupDialog() {
 }
 
 async function changeRemoteMarkets() {
+  if (isMiniGame()) {
+    form.value.remoteMarketId = form.value.remoteMarketIds[0]
+    activeMarketTab.value = marketKey(form.value.remoteMarketId)
+    return
+  }
   saveActiveMarketDraft()
   const selected = new Set(form.value.remoteMarketIds.map(String))
   for (const key of Object.keys(marketTierDrafts.value)) if (!selected.has(key)) delete marketTierDrafts.value[key]
@@ -1142,12 +1180,35 @@ async function changeActiveMarket(tabName: string | number) {
 }
 
 function changeRedemptionType() {
+  ++marketConfigurationRequest
+  if (isMiniGame()) {
+    previousOptions = form.value.remoteOptions
+    if (!datesEdited) form.value.dateRange = futureRange(1)
+    form.value.validityMode = 'CLAIM_DAY'
+    changeValidityMode('CLAIM_DAY')
+    form.value.remoteOptions = { ...defaultRemoteOptions(), singleKeyLimit: 1,
+      publishEnvironment: previousOptions.publishEnvironment, creationIntervalSeconds: previousOptions.creationIntervalSeconds }
+    remoteTagsLoading.value = rewardTierPresetLoading.value = false
+    if (availableRemoteMarkets.value.length === 4) form.value.remoteMarketIds = availableRemoteMarkets.value.map(market => market.id!)
+    void changeRemoteMarkets()
+  } else if (previousOptions) {
+    form.value.remoteOptions = previousOptions
+    if (!datesEdited) form.value.dateRange = futureRange(7)
+    previousOptions = undefined
+  }
+  if (isTgDelivery()) {
+    Object.assign(form.value.remoteOptions, {
+      flowTimes: 5, keyNumber: 1, singleUserLimit: 1, singleKeyLimit: 1,
+      checkUuid: true, uuidRewardLimit: 1, checkLoginIp: true, loginIpRewardLimit: 1,
+      checkRegisterIp: true, registerIpRewardLimit: 1,
+    })
+  }
   marketTierDrafts.value = {}
   form.value.tiers = []
   remoteTags.value = []
   remoteTagsLoaded.value = false
   rewardTierPreset.value = undefined
-  if (!form.value.remoteMarketId) return
+  if (isMiniGame() || !form.value.remoteMarketId) return
   void loadMarketTierConfiguration()
 }
 
@@ -1212,11 +1273,20 @@ function defaultAgentTiers(): CodeGroupTierDraft[] {
   }]
 }
 
+function defaultTgTiers(): CodeGroupTierDraft[] {
+  return [{ userType: 'ALL_USERS', displayName: '全部用户', minDepositAmount: 0,
+    bonusAmount: 17, bonusMaxAmount: 27, labelIds: [] }]
+}
+
 /** Applies a usable saved preset, otherwise builds defaults from the current market's tags. */
 function applyMarketTierDefaults() {
   const preset = rewardTierPreset.value
   if (preset?.exists && !preset.stale && savedPresetMatchesCurrentMarket(preset)) {
     form.value.tiers = tiersFromRewardPreset(preset)
+    return
+  }
+  if (isTgDelivery()) {
+    form.value.tiers = defaultTgTiers()
     return
   }
   if (isPreviousDayDeposit()) {
@@ -1235,6 +1305,7 @@ function applyMarketTierDefaults() {
 }
 
 function applyFutureRange(days: number) {
+  datesEdited = true
   form.value.dateRange = futureRange(days)
 }
 
@@ -1300,6 +1371,10 @@ function isLabelUsedByOtherTier(labelId: string | number, currentTier: CodeGroup
 }
 
 function restoreStandardTiers() {
+  if (isTgDelivery()) {
+    form.value.tiers = defaultTgTiers()
+    return
+  }
   if (isAgentCodeGroup()) {
     form.value.tiers = defaultAgentTiers()
     return
@@ -1370,8 +1445,16 @@ function wait(milliseconds: number) {
 }
 
 function validateForm() {
+  if (isMiniGame()) {
+    const { gameDailyCount, gameMin, gameMax } = form.value
+    if (new Set(form.value.remoteMarketIds.map(String)).size !== 4) return '小游戏需要选择四个不同盘口'
+    if (!Number.isInteger(gameDailyCount) || gameDailyCount < 1 || gameDailyCount > 5000) return '每天生成数量请输入 1–5000 的整数'
+    if (gameMin == null || gameMax == null || !Number.isInteger(gameMin) || !Number.isInteger(gameMax)
+      || gameMin < 0 || gameMax < gameMin) return '请填写有效的整数兑换金额上下限'
+  }
   const keyNumber = form.value.remoteOptions.keyNumber
-  if (!usesSpecialCode.value && (!Number.isInteger(keyNumber) || keyNumber < 1 || keyNumber > 1000)) return '每组兑换码数量请输入 1–1000 的整数'
+  const maxKeyNumber = isTgDelivery() ? 100 : 1000
+  if (!usesSpecialCode.value && (!Number.isInteger(keyNumber) || keyNumber < 1 || keyNumber > maxKeyNumber)) return `每组兑换码数量请输入 1–${maxKeyNumber} 的整数`
   const [from, to] = form.value.dateRange || []
   if (!from || !to || to < from) return '请选择有效的兑换日期范围'
   const [validFromDayOffset, validToDayOffset] = validityOffsets.value
@@ -1413,16 +1496,25 @@ async function checkCreationDuplicates() {
   }))
   duplicateConflicts.value = []
   duplicateCheckProgress.value = '正在进行本地查重…'
-  const local = await api.redemption.checkDuplicates(markets, false)
-  duplicateConflicts.value = local.conflicts
-  if (checkRemoteDuplicates.value) {
-    for (const [index, market] of markets.entries()) {
-      duplicateCheckProgress.value = `正在远端查重（${index + 1}/${markets.length}）：${marketLabel(market.marketId)}，可能耗时较长…`
-      const checked = await api.redemption.checkDuplicates([market], true)
-      if (!checked.remoteChecked) throw Error('远端查重未完成，本次未创建配置')
-      const combined = new Map([...duplicateConflicts.value, ...checked.conflicts].map(conflict =>
-        [`${conflict.marketId}:${conflict.code}:${conflict.issueId || conflict.configurationId}`, conflict]))
-      duplicateConflicts.value = [...combined.values()]
+  if (isMiniGame()) {
+    if (checkRemoteDuplicates.value) duplicateCheckProgress.value = '正在为四个盘口查重，可能耗时较长…'
+    const preview = await api.redemption.previewGame(form.value.dateRange[0], form.value.dateRange[1],
+      form.value.gameDailyCount, form.value.remoteMarketIds, checkRemoteDuplicates.value)
+    if (checkRemoteDuplicates.value && !preview.check.remoteChecked) throw Error('远端查重未完成，本次未创建配置')
+    gamePlan = preview.codes
+    duplicateConflicts.value = preview.check.conflicts
+  } else {
+    const local = await api.redemption.checkDuplicates(markets, false)
+    duplicateConflicts.value = local.conflicts
+    if (checkRemoteDuplicates.value) {
+      for (const [index, market] of markets.entries()) {
+        duplicateCheckProgress.value = `正在远端查重（${index + 1}/${markets.length}）：${marketLabel(market.marketId)}，可能耗时较长…`
+        const checked = await api.redemption.checkDuplicates([market], true)
+        if (!checked.remoteChecked) throw Error('远端查重未完成，本次未创建配置')
+        const combined = new Map([...duplicateConflicts.value, ...checked.conflicts].map(conflict =>
+          [`${conflict.marketId}:${conflict.code}:${conflict.issueId || conflict.configurationId}`, conflict]))
+        duplicateConflicts.value = [...combined.values()]
+      }
     }
   }
   if (duplicateConflicts.value.length) {
@@ -1496,6 +1588,7 @@ async function createCodeGroup() {
   if (!await checkCreationDuplicates()) return
   try {
     if (!duplicateCreationReview.value?.confirmed) await ElMessageBox.confirm(
+      isMiniGame() ? gameCreationSummary() :
       `系统会将 ${form.value.remoteMarketIds.length} 个盘口汇总为一条任务，并按盘口顺序串行创建 ${expectedTaskCount()} 组远端配置，每组 ${codesPerGroup.value} 个${usesSpecialCode.value ? '特殊' : '普通'}兑换码，共 ${expectedTaskCount() * codesPerGroup.value} 个；生效规则为“${validityRuleSummary.value}”。此次仅创建配置。下载时可按盘口选择系统发布、手动发布或直接取码。`,
       '确认批量生成兑换码组',
       { type: 'warning', confirmButtonText: '确认并开始生成', cancelButtonText: '取消' },
@@ -1521,6 +1614,7 @@ async function createCodeGroup() {
   try {
     const created: RedemptionBatchDetail[] = []
     const failedMarkets: string[] = []
+    const gameGroups: RedemptionCodeGroupInput[] = []
     for (const [index, marketId] of form.value.remoteMarketIds.entries()) {
       const draft = marketTierDrafts.value[marketKey(marketId)]
       if (!draft) continue
@@ -1545,16 +1639,26 @@ async function createCodeGroup() {
         remoteMarketId: marketId,
         exportGroupKey,
         redemptionType: form.value.redemptionType,
-        specialCodeNaming: usesSpecialCode.value ? form.value.specialCodeNaming : 'ORIGINAL',
+        specialCodeNaming: !isMiniGame() && usesSpecialCode.value ? form.value.specialCodeNaming : 'ORIGINAL',
         tierUserTypes: draft.tiers.map((tier) => tier.userType),
         tierLabelIds: draft.tiers.map((tier) => tier.userType === 'ALL_USERS' ? [] : tier.labelIds),
         remoteOptions: { ...form.value.remoteOptions, keyNumber: codesPerGroup.value },
+      }
+      if (isMiniGame()) {
+        gameGroups.push(input)
+        continue
       }
       try {
         created.push(await api.redemption.createGroup(input))
       } catch (error) {
         failedMarkets.push(`${marketLabel(marketId)}：${error instanceof Error ? error.message : '创建失败'}`)
       }
+    }
+    if (isMiniGame()) {
+      const ids = await api.redemption.createGame(gameGroups, form.value.gameDailyCount, gamePlan)
+      gamePlan = {}
+      codeGroupDialogVisible.value = false
+      for (const id of ids) created.push(await api.redemption.batch(id))
     }
     if (!created.length) {
       ElMessage.error(`所有盘口的兑换码组均创建失败：${failedMarkets.join('；')}`)
@@ -1601,14 +1705,21 @@ async function generateCodes(initial: RedemptionBatchDetail, duplicateReview?: R
     const reviewed = duplicateReview ?? (pendingIssues.length ? await checkPendingCreationDuplicates(detail) : undefined)
     if (reviewed === false) return false
     const intervalMs = Math.max(1, detail.batch.remoteOptions?.creationIntervalSeconds ?? form.value.remoteOptions.creationIntervalSeconds ?? 5) * 1000
+    const game = detail.batch.redemptionType === 'MINI_GAME'
+    if (game) pauseGame.value = false
     for (const [index, issue] of pendingIssues.entries()) {
       if (issue.workflowStatus !== 'PENDING_CREATION') continue
       const requestStartedAt = Date.now()
-      detail = reviewed
+      if (game) {
+        if (pauseGame.value) { ElMessage.info('已暂停，四个盘口的码串和创建进度已保存'); return false }
+        gameProgress.value = `小游戏 · ${detail.batch.remoteMarketName} · 本轮创建 ${index + 1} / ${pendingIssues.length}`
+        await api.redemption.createGameStep(issue.id)
+      } else detail = reviewed
         ? await api.redemption.createRemoteConfiguration(issue.id, false, reviewed)
         : await api.redemption.createRemoteConfiguration(issue.id)
       if (index < pendingIssues.length - 1) await wait(Math.max(0, intervalMs - (Date.now() - requestStartedAt)))
     }
+    if (game) detail = await api.redemption.batch(detail.batch.id)
     const verified = await confirmCreationRewards(detail)
     if (!verified) return false
     detail = verified
@@ -1622,6 +1733,7 @@ async function generateCodes(initial: RedemptionBatchDetail, duplicateReview?: R
     ElMessage.warning(`已停止后续自动创建：${error instanceof Error ? error.message : '请求结果未确认，请查看任务明细'}`)
     return false
   } finally {
+    if (detail.batch.redemptionType === 'MINI_GAME') gameProgress.value = ''
     markProcessing(detail.batch.id, false)
     try {
       detail = await api.redemption.batch(detail.batch.id)
@@ -1833,9 +1945,13 @@ async function downloadPublishedCodes(row: CodeGroupRow) {
     failed = downloadable.length !== pending.length
     for (const issue of downloadable) {
       attemptedDownload = true
-      try { detail = await api.redemption.downloadRemoteCode(issue.id) }
+      try {
+        if (detail.batch.redemptionType === 'MINI_GAME') await api.redemption.downloadGameStep(issue.id)
+        else detail = await api.redemption.downloadRemoteCode(issue.id)
+      }
       catch (error) { failed = true; ElMessage.error(error instanceof Error ? error.message : '兑换码下载失败') }
     }
+    if (detail.batch.redemptionType === 'MINI_GAME') detail = await api.redemption.batch(detail.batch.id)
     replaceCodeGroup({ campaign: row.campaign, detail })
     const complete = detail.batch.status === 'COMPLETED'
     ElMessage[complete ? 'success' : 'warning'](complete ? '兑换码已全部入库，可下载 Excel' : failed ? '发布已完成，但部分配置待核对或下载异常，请查看任务明细' : '兑换码尚未全部入库')
@@ -2423,6 +2539,10 @@ async function continuePendingCreation(row: CodeGroupRow) {
         '继续创建剩余配置', { type: 'warning', confirmButtonText: '继续创建', cancelButtonText: '取消' },
       )
     } catch { return }
+    if (current.detail.batch.redemptionType === 'MINI_GAME') {
+      await generateCodes(current.detail, review)
+      return
+    }
     for (const [index, issueId] of targets.entries()) {
       // Refresh after confirmation and between writes; another page may have made progress.
       current = { campaign: row.campaign, detail: await api.redemption.batch(batchId) }
@@ -2572,7 +2692,14 @@ async function requestDownload(target: CodeGroupRow | CodeGroupTask, excel: bool
         markProcessing(batch.id, true)
         try {
           for (const issue of row.detail.issues.filter(item => item.workflowStatus !== 'CODE_IMPORTED')) {
-            row.detail = await api.redemption.downloadRemoteCode(issue.id, true)
+            if (batch.redemptionType === 'MINI_GAME') await api.redemption.downloadGameStep(issue.id, true)
+            else {
+              row.detail = await api.redemption.downloadRemoteCode(issue.id, true)
+              replaceCodeGroup(row)
+            }
+          }
+          if (batch.redemptionType === 'MINI_GAME') {
+            row.detail = await api.redemption.batch(batch.id)
             replaceCodeGroup(row)
           }
         } finally { markProcessing(batch.id, false) }
@@ -2594,7 +2721,8 @@ async function exportMultiMarketGroup(task: CodeGroupTask) {
   exportingGroupKey.value = groupKey
   try {
     saveDownloadedFile(await api.redemption.exportMultiMarketGroup(groupKey))
-    ElMessage.success('多盘口兑换码 Excel 已开始下载，每个盘口分别保存为一个 Sheet')
+    ElMessage.success(task.members[0].detail.batch.redemptionType === 'MINI_GAME'
+      ? '四个盘口的兑换码已核对一致，已导出一份小游戏表格' : '多盘口兑换码 Excel 已开始下载，每个盘口分别保存为一个 Sheet')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '多盘口兑换码 Excel 处理失败')
   } finally {
@@ -2709,6 +2837,9 @@ onUnmounted(() => {
 
 <template>
   <section class="redemption-page" :class="{ 'task-detail-page': detailMode }">
+    <div v-if="gameProgress" class="submit-hint" role="status">
+      {{ gameProgress }} <el-button size="small" :disabled="pauseGame" @click="pauseGame = true">{{ pauseGame ? '当前请求完成后暂停' : '暂停生成' }}</el-button>
+    </div>
     <template v-if="!detailMode">
     <div class="page-title-row">
       <div>
@@ -2823,15 +2954,17 @@ onUnmounted(() => {
       <el-form label-position="top" class="code-group-form" :disabled="checkingDuplicates || working">
         <div class="code-group-form__grid">
           <el-form-item class="code-group-form__date-range" label="开始兑换日期范围（表格列）" required>
-            <el-date-picker v-model="form.dateRange" type="daterange" value-format="YYYY-MM-DD" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" :disabled-date="(date: Date) => date < new Date(`${todayIso()}T00:00:00`)" style="width: 100%" />
+            <el-date-picker v-model="form.dateRange" @change="datesEdited = true" type="daterange" value-format="YYYY-MM-DD" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" :disabled-date="(date: Date) => date < new Date(`${todayIso()}T00:00:00`)" style="width: 100%" />
             <div class="date-presets"><span>快捷选择</span><el-button size="small" @click="applyFutureRange(7)">未来 7 天</el-button><el-button size="small" @click="applyFutureRange(30)">未来 30 天</el-button></div>
-            <p class="field-note">范围内每一天对应表格中的一列；系统按照“开始兑换日 × 用户类型/标签档位”生成独立兑换码组，例如 <strong>{{ isAgentCodeGroup() ? '9-02代理存款200' : (isPreviousDayDeposit() ? 'NEW-818存款200' : 'NEW-808到814存款100') }}</strong>。</p>
+            <p v-if="isMiniGame()" class="field-note game-field-note">每天单独生成一列。四个盘口核对一致后，导出一份 Excel。</p>
+            <p v-else class="field-note">范围内每一天对应表格中的一列；系统按照“开始兑换日 × 用户类型/标签档位”生成独立兑换码组，例如 <strong>{{ isTgDelivery() ? 'TG投放专用121101' : (isAgentCodeGroup() ? '9-02代理存款200' : (isPreviousDayDeposit() ? 'NEW-818存款200' : 'NEW-808到814存款100')) }}</strong>。</p>
           </el-form-item>
           <el-form-item class="code-group-form__validity" label="兑换码生效时间（远端 valid_time）" required>
-            <div class="validity-editor">
+            <div v-if="isMiniGame()" class="field-note">仅兑换日当天有效，00:00:00 至 23:59:59，每日刷新。</div>
+            <div v-else class="validity-editor">
               <el-radio-group v-model="form.validityMode" @change="(value) => changeValidityMode(value as ValidityMode)">
                 <el-radio value="CLAIM_DAY">跟随开始兑换日（默认）</el-radio>
-                <el-radio value="CUSTOM_OFFSETS">自定义相对日期</el-radio>
+                <el-radio v-if="!isMiniGame()" value="CUSTOM_OFFSETS">自定义相对日期</el-radio>
               </el-radio-group>
               <div v-if="form.validityMode === 'CUSTOM_OFFSETS'" class="validity-editor__offsets">
                 <label><span>生效开始</span><span class="validity-editor__formula">开始兑换日 +</span><el-input-number v-model="form.validFromDayOffset" :min="0" :max="365" :precision="0" controls-position="right" @change="keepValidityOffsetsOrdered" /><span>天</span></label>
@@ -2847,15 +2980,19 @@ onUnmounted(() => {
               <p class="field-note">只改变远端兑换码的实际生效区间；表格列、任务分组和充值统计窗口仍以开始兑换日为准。</p>
             </div>
           </el-form-item>
-          <el-form-item class="code-group-form__code-type" label="兑换码类型" required>
+          <el-form-item class="code-group-form__code-type" label="业务模板" required>
             <el-radio-group v-model="form.redemptionType" @change="changeRedemptionType">
               <el-radio value="SEVEN_DAY_DEPOSIT">近 7 天充值</el-radio>
               <el-radio value="PREVIOUS_DAY_DEPOSIT">日充值</el-radio>
               <el-radio value="AGENT">代理</el-radio>
+              <el-radio value="TG_DELIVERY">TG投放专用</el-radio>
+              <el-radio value="MINI_GAME">小游戏</el-radio>
             </el-radio-group>
-            <p class="field-note">日充值只核验开始兑换日前一天的充值金额；代理类型将按生效首日生成“9-02代理全部 / 9-02代理存款200”名称，并导出代理模板样式。兑换码实际有效期以上方规则为准。</p>
+            <p v-if="isMiniGame()" class="field-note">例如 12 月 15 日生成「小游戏1215」，码串形如 1215raj5836。四个盘口共用同一码串，每个盘口限领一次，当天有效。</p>
+            <p v-else class="field-note">日充值只核验开始兑换日前一天的充值金额；代理类型将按生效首日生成名称。TG投放专用按开始兑换日期和盘口分别编号，例如 TG投放专用121101，并创建远端普通兑换码。兑换码实际有效期以上方规则为准。</p>
+            <p v-if="isTgDelivery()" class="field-note">手机号绑定沿用当前默认设置，请在其他创建参数中核对。</p>
           </el-form-item>
-          <el-form-item v-if="usesSpecialCode" class="code-group-form__code-type" label="10000 档位码串后缀">
+          <el-form-item v-if="usesSpecialCode && !isMiniGame()" class="code-group-form__code-type" label="10000 档位码串后缀">
             <div>
               <el-radio-group v-model="form.specialCodeNaming">
                 <el-radio value="TEN_K">10K</el-radio>
@@ -2870,20 +3007,33 @@ onUnmounted(() => {
             <p class="field-note">所有已配置可用账号的盘口均可创建日充值兑换码。优先使用已保存预设；默认档位按当前盘口标签的充值区间匹配，未匹配的档位请手动选择标签。充值 0 档为所有用户。</p>
           </el-form-item>
           <el-form-item class="code-group-form__market" label="盘口" required>
-            <el-select v-model="form.remoteMarketIds" :loading="remoteConnectionsLoading" multiple collapse-tags collapse-tags-tooltip filterable placeholder="选择一个或多个盘口" @change="changeRemoteMarkets">
+            <el-select v-model="form.remoteMarketIds" :loading="remoteConnectionsLoading" multiple :multiple-limit="isMiniGame() ? 4 : 0" :collapse-tags="!isMiniGame()" collapse-tags-tooltip filterable :placeholder="isMiniGame() ? '请选择四个盘口' : '选择一个或多个盘口'" @change="changeRemoteMarkets">
               <el-option v-for="market in availableRemoteMarkets" :key="market.id" :label="[market.code, market.name].filter(Boolean).join(' · ') || '未命名盘口'" :value="market.id" />
             </el-select>
-            <p v-if="selectedRemoteConnection" class="field-note">当前编辑 {{ marketLabel(form.remoteMarketId) }}，系统将自动选择账号 {{ selectedRemoteConnection.username }}。</p>
+            <p v-if="isMiniGame()" class="field-note">已选 {{ form.remoteMarketIds.length }} / 4 个盘口，共用下方奖励设置。</p>
+            <p v-else-if="selectedRemoteConnection" class="field-note">当前编辑 {{ marketLabel(form.remoteMarketId) }}，系统将自动选择账号 {{ selectedRemoteConnection.username }}。</p>
             <p v-else-if="!remoteConnectionsLoading" class="field-note field-note--danger">暂无可用盘口，请先在“远端连接”中完成盘口和账号配置。</p>
           </el-form-item>
         </div>
 
+        <section v-if="isMiniGame()" class="tier-panel">
+          <div class="code-group-form__grid code-group-form__grid--options">
+            <el-form-item label="每天生成数量" required>
+              <el-input-number v-model="form.gameDailyCount" :min="1" :max="5000" :precision="0" step-strictly controls-position="right" />
+              <p class="field-note game-field-note">1–5000 个，四盘口共用</p>
+            </el-form-item>
+            <el-form-item label="兑换金额下限" required><el-input-number v-model="form.gameMin" :min="0" :max="1000000" :precision="0" controls-position="right" placeholder="请输入整数" /></el-form-item>
+            <el-form-item label="兑换金额上限" required><el-input-number v-model="form.gameMax" :min="0" :max="1000000" :precision="0" controls-position="right" placeholder="请输入整数" /></el-form-item>
+          </div>
+          <p class="field-note">全部用户和渠道，无充值门槛。每日刷新，领奖判断条件不勾选。每个码在各盘口按用户、设备、登录 IP、注册 IP 分别限领 1 次。</p>
+        </section>
+        <template v-else>
         <el-tabs v-if="form.remoteMarketIds.length" v-model="activeMarketTab" class="market-tier-tabs" @tab-change="changeActiveMarket">
           <el-tab-pane v-for="marketId in form.remoteMarketIds" :key="marketKey(marketId)" :name="marketKey(marketId)" :label="marketLabel(marketId)" />
         </el-tabs>
         <section class="tier-panel">
           <div class="tier-panel__heading">
-          <div><strong>{{ marketLabel(form.remoteMarketId) }} · 用户类型与兑换金额</strong><p>每个档位先选择用户类型。“标签用户”必须选择标签 ID；“全部用户”不会向远端发送标签数组。预设按当前账号和兑换码类型独立保存，三种兑换码类型互不覆盖。</p>
+          <div><strong>{{ marketLabel(form.remoteMarketId) }} · 用户类型与兑换金额</strong><p>每个档位先选择用户类型。“标签用户”必须选择标签 ID；“全部用户”不会向远端发送标签数组。预设按当前账号和业务模板独立保存。</p>
             <p v-if="rewardTierPresetLoading" class="field-note">正在读取已保存标签和组合预设…</p>
             <p v-else-if="marketConfigurationError" class="field-note field-note--danger">{{ marketConfigurationError }}，请重新加载；已填写档位和金额会保留。</p>
             <p v-else-if="rewardTierPreset?.exists" class="field-note"><el-tag size="small" :type="rewardTierPreset.stale ? 'warning' : 'success'">{{ rewardTierPreset.stale ? '预设待确认' : '已保存预设' }}</el-tag> 保存于 {{ formatDateTime(rewardTierPreset.savedAt) }}</p>
@@ -2921,6 +3071,7 @@ onUnmounted(() => {
           </div>
         </section>
 
+        </template>
         <el-form-item v-if="usesSpecialCode" label="创建前查重">
           <el-checkbox v-model="checkRemoteDuplicates">同时进行远端查重</el-checkbox>
           <p class="field-note">本地查重始终执行。开启远端查重后会读取所选盘口的配置目录，配置较多时可能耗时较长。</p>
@@ -2938,35 +3089,42 @@ onUnmounted(() => {
               </el-form-item>
               <el-form-item label="流水倍数"><el-input-number v-model="form.remoteOptions.flowTimes" :min="0" :max="1000" controls-position="right" /></el-form-item>
               <el-form-item label="串行间隔时间"><el-input-number v-model="form.remoteOptions.creationIntervalSeconds" :min="1" :max="60" controls-position="right" /><span class="field-unit">秒</span><p class="field-note">每条远端配置创建请求的最小间隔，默认 5 秒。</p></el-form-item>
-              <el-form-item v-if="usesSpecialCode" label="特殊兑换码"><p class="field-note">{{ isPreviousDayDeposit() ? '每组 1 个码，例如 1110rajfree 或 1110raj200。' : '每组 1 个码，例如 1110raj7days100。' }}</p></el-form-item>
-              <el-form-item v-else label="普通兑换码每组数量"><el-input-number v-model="form.remoteOptions.keyNumber" :min="1" :max="1000" :precision="0" step-strictly controls-position="right" /><p class="field-note">默认 1，可填写 1–1000。每个“开始兑换日 × 档位”生成一组，每组包含此数量的独立兑换码。</p></el-form-item>
+              <el-form-item v-if="isMiniGame()" label="特殊兑换码"><p class="field-note">每码独立创建一个配置，每个平台限领一次。</p></el-form-item>
+              <el-form-item v-else-if="usesSpecialCode" label="特殊兑换码"><p class="field-note">{{ isPreviousDayDeposit() ? '每组 1 个码，例如 1110rajfree 或 1110raj200。' : '每组 1 个码，例如 1110raj7days100。' }}</p></el-form-item>
+              <el-form-item v-else label="普通兑换码每组数量"><el-input-number v-model="form.remoteOptions.keyNumber" :min="1" :max="isTgDelivery() ? 100 : 1000" :precision="0" step-strictly controls-position="right" /><p class="field-note">默认 1，可填写 1–{{ isTgDelivery() ? 100 : 1000 }}。每个“开始兑换日 × 档位”生成一组，每组包含此数量的独立兑换码。</p></el-form-item>
+              <template v-if="!isMiniGame()">
               <el-form-item label="最低累计充值金额"><el-input-number v-model="form.remoteOptions.activityRecharge" :min="0" :max="100000000" :precision="2" controls-position="right" placeholder="不限制" /></el-form-item>
               <el-form-item label="最低充值次数"><el-input-number v-model="form.remoteOptions.activityRechargeCount" :min="0" :max="100000" controls-position="right" placeholder="不限制" /></el-form-item>
               <el-form-item label="关联活动 ID"><el-input-number v-model="form.remoteOptions.activityId" :min="1" :max="999999999999" controls-position="right" placeholder="不关联" /></el-form-item>
               <el-form-item label="单用户领取次数"><el-input-number v-model="form.remoteOptions.singleUserLimit" :min="1" :max="100" controls-position="right" /></el-form-item>
               <el-form-item label="单兑换码领取次数"><el-input-number v-model="form.remoteOptions.singleKeyLimit" :min="1" :max="100000" controls-position="right" /></el-form-item>
+              </template>
             </div>
             <div class="advanced-options__fixed"><span>配置状态：待发布</span><span>用户类型：按各档位设置</span><span>有效时间：{{ validityRuleSummary }}</span></div>
             <div class="advanced-options__toggle-grid">
               <el-form-item label="是否绑定银行卡"><el-radio-group v-model="form.remoteOptions.requireBindBankCard"><el-radio :value="false">关闭</el-radio><el-radio :value="true">开启</el-radio></el-radio-group></el-form-item>
               <el-form-item label="是否绑定手机号"><el-radio-group v-model="form.remoteOptions.requireBindPhone"><el-radio :value="false">关闭</el-radio><el-radio :value="true">开启</el-radio></el-radio-group></el-form-item>
+              <template v-if="!isMiniGame()">
               <el-form-item label="检测设备 ID"><el-radio-group v-model="form.remoteOptions.checkUuid"><el-radio :value="false">关闭</el-radio><el-radio :value="true">开启</el-radio></el-radio-group></el-form-item>
               <el-form-item label="单设备最大领取次数"><el-input-number v-model="form.remoteOptions.uuidRewardLimit" :min="1" :max="100" controls-position="right" :disabled="!form.remoteOptions.checkUuid" /></el-form-item>
               <el-form-item label="检测登录 IP"><el-radio-group v-model="form.remoteOptions.checkLoginIp"><el-radio :value="false">关闭</el-radio><el-radio :value="true">开启</el-radio></el-radio-group></el-form-item>
               <el-form-item label="单登录 IP 最大领取次数"><el-input-number v-model="form.remoteOptions.loginIpRewardLimit" :min="1" :max="100" controls-position="right" :disabled="!form.remoteOptions.checkLoginIp" /></el-form-item>
               <el-form-item label="检测注册 IP"><el-radio-group v-model="form.remoteOptions.checkRegisterIp"><el-radio :value="false">关闭</el-radio><el-radio :value="true">开启</el-radio></el-radio-group></el-form-item>
               <el-form-item label="单注册 IP 最大领取次数"><el-input-number v-model="form.remoteOptions.registerIpRewardLimit" :min="1" :max="100" controls-position="right" :disabled="!form.remoteOptions.checkRegisterIp" /></el-form-item>
+              </template>
             </div>
-            <p class="field-note">最低累计充值金额、最低充值次数和关联活动 ID 默认不限制；留空时创建请求会省略对应字段。</p>
+            <p v-if="!isMiniGame()" class="field-note">最低累计充值金额、最低充值次数和关联活动 ID 默认不限制；留空时创建请求会省略对应字段。</p>
           </el-collapse-item>
         </el-collapse>
-        <p v-if="form.remoteMarketIds.length" class="submit-hint">已选择 {{ form.remoteMarketIds.length }} 个盘口，共创建 {{ expectedTaskCount() }} 组远端配置，预计 {{ expectedTaskCount() * (codesPerGroup || 1) }} 个兑换码。远端生效时间：{{ validityRuleSummary }}。全部创建完成后，可在下载时按盘口选择是否先发布。</p>
+        <p v-if="isMiniGame()" class="submit-hint">每天 {{ form.gameDailyCount }} 个不同码 × 4 个盘口，合计 {{ expectedTaskCount() }} 条远端配置。仅在兑换日 00:00:00 至 23:59:59 有效。</p>
+        <p v-else-if="form.remoteMarketIds.length" class="submit-hint">已选择 {{ form.remoteMarketIds.length }} 个盘口，共创建 {{ expectedTaskCount() }} 组远端配置，预计 {{ expectedTaskCount() * (codesPerGroup || 1) }} 个兑换码。远端生效时间：{{ validityRuleSummary }}。全部创建完成后，可在下载时按盘口选择是否先发布。</p>
       </el-form>
       <template #footer><span v-if="checkingDuplicates" role="status" class="field-note">{{ duplicateCheckProgress }}</span><el-button :disabled="checkingDuplicates || working" @click="codeGroupDialogVisible = false">取消</el-button><el-button type="primary" :loading="checkingDuplicates || working" @click="createCodeGroup">{{ checkingDuplicates ? '正在查重' : '开始生成' }}</el-button></template>
     </el-dialog>
 
     <el-dialog v-model="duplicateDialogVisible" title="发现同码记录，请确认是否继续创建" width="1000px" append-to-body @close="finishDuplicateReview(false)">
       <el-alert type="warning" :closable="false" show-icon title="发现同码记录。阅览并确认后，仍可按本次任务参数继续创建。" />
+      <p v-if="codeGroupDialogVisible && isMiniGame()" class="field-note">{{ gameCreationSummary() }}</p>
       <p class="field-note">以下 {{ duplicateConflicts.length }} 条同码记录集中确认一次，无需逐码确认。确认随任务保存，刷新页面、继续创建和重试均会沿用；同一任务不因历史同码记录变化再次要求确认。</p>
       <p class="field-note">本地记录是历史资料，不代表远端配置仍然存在或仍是表中奖励。管理员在远端删除后，本系统可能尚未记录；无需删除本地历史记录才能继续。</p>
       <p class="field-note">本次确认用于创建新配置；旧记录会保留，不会自动复用旧配置。若远端仍有同码，可能拒绝创建；系统会展示实际结果，结果不明时暂停。</p>
@@ -3047,7 +3205,7 @@ onUnmounted(() => {
         <el-button @click="verificationDialogVisible = false">关闭</el-button>
         <el-button v-if="verificationTarget && canLinkExternal(verificationTarget)" @click="openExternalPublication(verificationTarget)">{{ externalActionLabel(verificationTarget) }}</el-button>
         <el-button v-if="verificationTarget" :loading="verifyingPublicationIds.has(String(verificationTarget.detail.batch.id))" @click="inspectPublication(verificationTarget)">刷新状态</el-button>
-        <el-button v-if="verificationTarget && missingConfigurations(verificationTarget).length && canExport" :loading="resolvingMissingBatchId === verificationTarget.detail.batch.id" @click="acceptAvailableCodes(verificationTarget)">接受当前配置，下载已有兑换码</el-button>
+        <el-button v-if="verificationTarget && verificationTarget.detail.batch.redemptionType !== 'MINI_GAME' && missingConfigurations(verificationTarget).length && canExport" :loading="resolvingMissingBatchId === verificationTarget.detail.batch.id" @click="acceptAvailableCodes(verificationTarget)">接受当前配置，下载已有兑换码</el-button>
         <el-button v-if="verificationTarget && missingConfigurations(verificationTarget).length && canGenerate" type="warning" :loading="resolvingMissingBatchId === verificationTarget.detail.batch.id" @click="regenerateMissingConfigurations(verificationTarget)">重建缺失配置并补齐下载</el-button>
         <el-button v-if="verificationTarget && canStartDownload(verificationTarget) && !isSuccess(verificationTarget)" type="primary" :loading="isProcessing(verificationTarget)" :disabled="downloadingTask" @click="requestDownload(verificationTarget, false)">下载兑换码</el-button>
       </template>
@@ -3127,8 +3285,8 @@ onUnmounted(() => {
           <el-descriptions-item v-if="publicationCheck(selectedGroup)?.configurations.some(item => item.state !== 'MATCHED')" label="配置核验结果" :span="2">{{ configurationVerificationSummary(publicationCheck(selectedGroup), undefined, selectedGroup.detail.issues) }}</el-descriptions-item>
           <el-descriptions-item label="远端账号">{{ selectedGroup.detail.batch.remoteConnectionName || '—' }}</el-descriptions-item>
           <el-descriptions-item label="盘口">{{ remoteMarketLabel(selectedGroup) }}</el-descriptions-item>
-          <el-descriptions-item label="兑换码类型">{{ redemptionTypeLabel(selectedGroup.detail.batch.redemptionType) }}</el-descriptions-item>
-          <el-descriptions-item v-if="selectedGroup.detail.batch.redemptionType !== 'AGENT'" label="10000 档位码串后缀">{{ selectedGroup.detail.batch.specialCodeNaming === 'TEN_K' ? '10K' : '10000' }}</el-descriptions-item>
+          <el-descriptions-item label="业务模板">{{ redemptionTypeLabel(selectedGroup.detail.batch.redemptionType) }}</el-descriptions-item>
+          <el-descriptions-item v-if="['SEVEN_DAY_DEPOSIT', 'PREVIOUS_DAY_DEPOSIT'].includes(selectedGroup.detail.batch.redemptionType)" label="10000 档位码串后缀">{{ selectedGroup.detail.batch.specialCodeNaming === 'TEN_K' ? '10K' : '10000' }}</el-descriptions-item>
           <el-descriptions-item label="用户类型 / 标签 ID">{{ labelsFor(selectedGroup) }}</el-descriptions-item>
           <el-descriptions-item label="本任务填写的单码领取上限">{{ singleKeyLimitLabel(selectedGroup) }}</el-descriptions-item>
           <el-descriptions-item label="远端生效规则" :span="2">{{ batchValidityRuleLabel(selectedGroup.detail.batch) }}</el-descriptions-item>
@@ -3191,7 +3349,7 @@ onUnmounted(() => {
           <el-button v-if="hasPendingPublishReservation(selectedGroup)" type="warning" :loading="recoveringPublishId === selectedGroup.detail.batch.id" @click="recoverPublishReservation(selectedGroup)">恢复发布</el-button>
           <el-button v-else-if="selectedGroup.detail.batch.status === 'READY_TO_PUBLISH'" type="primary" @click="openPublishDialog(selectedGroup)">选择发布方式</el-button>
           <el-button v-if="selectedGroup.detail.batch.status === 'PUBLISHED' && selectedGroup.detail.batch.remotePublishTaskId" :loading="verifyingPublicationIds.has(String(selectedGroup.detail.batch.id))" @click="inspectPublication(selectedGroup)">{{ missingConfigurations(selectedGroup).length ? '处理缺失配置' : '查看核验结果' }}</el-button>
-          <el-button v-if="(missingConfigurations(selectedGroup).length || isRepairing(selectedGroup)) && selectedGroup.detail.batch.importedCount > 0 && canExport" :loading="resolvingMissingBatchId === selectedGroup.detail.batch.id" @click="acceptAvailableCodes(selectedGroup)">仅下载已有兑换码</el-button>
+          <el-button v-if="selectedGroup.detail.batch.redemptionType !== 'MINI_GAME' && (missingConfigurations(selectedGroup).length || isRepairing(selectedGroup)) && selectedGroup.detail.batch.importedCount > 0 && canExport" :loading="resolvingMissingBatchId === selectedGroup.detail.batch.id" @click="acceptAvailableCodes(selectedGroup)">仅下载已有兑换码</el-button>
           <el-button v-if="canCancelScheduledPublish(selectedGroup)" type="danger" :disabled="!canCancelScheduledPublish(selectedGroup)" :loading="cancellingPublishId === selectedGroup.detail.batch.id" @click="cancelScheduledPublish(selectedGroup)">撤销发布</el-button>
           <el-button v-if="canStartDownload(selectedGroup) && !isSuccess(selectedGroup)" type="primary" :loading="isProcessing(selectedGroup)" :disabled="downloadingTask" @click="requestDownload(selectedGroup, false)">{{ selectedGroup.detail.issues.some(issue => issue.remoteError) ? '重试下载' : '下载兑换码' }}</el-button>
           <el-button v-if="canStartDownload(selectedGroup) && canExport" type="primary" :icon="Download" :loading="exportingId === selectedGroup.detail.batch.id" :disabled="downloadingTask" @click="requestDownload(selectedGroup, true)">下载当前盘口 Excel</el-button>
@@ -3273,6 +3431,7 @@ onUnmounted(() => {
 .code-group-form__validity { grid-column: 1 / -1; }
 .code-group-form__code-type { grid-column: 1 / -1; }
 .code-group-form__market { grid-column: 1 / -1; }
+.game-field-note { width: 100%; margin: 4px 0 0; }
 .date-presets { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .date-presets span { color: var(--theme-text-muted, #667085); font-size: 12px; }
 .validity-editor { width: 100%; padding: 13px 14px; border: 1px solid var(--theme-border, #d0d5dd); border-radius: 9px; background: var(--theme-surface, #fff); }

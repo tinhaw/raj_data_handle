@@ -159,6 +159,7 @@ class ErpCompatibilityRemoteCreateOptions(ApiSchema):
     """Non-secret configuration forwarded by the Java compatibility facade."""
 
     publish_environment: Literal["test", "prod"] = "test"
+    refresh_daily: bool = False
     flow_times: int = Field(ge=0, le=1000)
     activity_recharge: Decimal | None = Field(default=None, ge=0, max_digits=24, decimal_places=8)
     activity_recharge_count: int | None = Field(default=None, ge=0, le=100_000)

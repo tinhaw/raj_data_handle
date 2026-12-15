@@ -870,8 +870,15 @@ export const api = {
     list: async () => (await request<unknown>(() => apiClient.get('/redemption-campaigns')) as unknown[]).map(normalizeRedemptionCampaign),
     get: async (id: string | number) => normalizeRedemptionCampaign(await request<unknown>(() => apiClient.get(`/redemption-campaigns/${id}`))),
     create: async (campaign: Partial<RedemptionCampaign>) => normalizeRedemptionCampaign(await request<unknown>(() => apiClient.post('/redemption-campaigns', redemptionCampaignRequest(campaign)))),
+    previewGame: (from: string, to: string, dailyCount: number, marketIds: Array<string | number>, checkRemote: boolean) =>
+      request<{ codes: Record<string, string[]>; check: RedemptionDuplicateResult }>(() => apiClient.post('/redemption-campaigns/groups/mini-game/preview',
+        { from, to, dailyCount, marketIds, checkRemote }, { timeout: checkRemote ? 420_000 : 60_000 })),
+    createGame: (groups: RedemptionCodeGroupInput[], dailyCount: number, codes: Record<string, string[]>) =>
+      request<Array<string | number>>(() => apiClient.post('/redemption-campaigns/groups/mini-game', { groups, dailyCount, codes }, { timeout: 180_000 })),
+    createGameStep: (issueId: string | number) =>
+      request<string | number>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/remote-create-step`, undefined, { timeout: 180_000 })),
     checkDuplicates: (markets: RedemptionDuplicateMarket[], checkRemote: boolean) => request<RedemptionDuplicateResult>(() => apiClient.post('/redemption-campaigns/groups/duplicate-check', { markets, checkRemote }, { timeout: checkRemote ? 100_000 : 15_000 })),
-    checkPendingTaskDuplicates: (batchId: string | number) => request<RedemptionDuplicateResult>(() => apiClient.post(`/redemption-campaigns/batches/${batchId}/creation-duplicate-check`, {}, { timeout: 15_000 })),
+    checkPendingTaskDuplicates: (batchId: string | number) => request<RedemptionDuplicateResult>(() => apiClient.post(`/redemption-campaigns/batches/${batchId}/creation-duplicate-check`, {}, { timeout: 60_000 })),
     confirmTaskDuplicateReview: (batchId: string | number, review: RedemptionDuplicateReview) => request<void>(() => apiClient.post(`/redemption-campaigns/batches/${batchId}/creation-duplicate-review`, review)),
     createGroup: async (group: RedemptionCodeGroupInput) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post('/redemption-campaigns/groups', {
       ...group,
@@ -913,6 +920,8 @@ export const api = {
     rebuildMissing: async (issueId: string | number, recoveryId: string | number, rowVersion: number) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/rebuild`, { recoveryId, rowVersion, confirmed: true }, { timeout: 180_000 }))),
     reuseExistingConfiguration: async (issueId: string | number, rowVersion: number, configurationId?: string) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/reuse`, { rowVersion, configurationId }))),
     createRemoteConfiguration: async (issueId: string | number, retryFailed = false, review?: RedemptionDuplicateReview) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/remote-create`, review, { params: { retryFailed }, timeout: 180_000 }))),
+    downloadGameStep: (issueId: string | number, withoutPublication = false) =>
+      request<string | number>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/remote-download-step`, null, { params: { withoutPublication }, timeout: 180_000 })),
     downloadRemoteCode: async (issueId: string | number, withoutPublication = false) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/remote-download`, null, { params: { withoutPublication } }))),
     publishBatch: async (batchId: string | number, rowVersion?: number) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post(`/redemption-campaigns/batches/${batchId}/publish`, { rowVersion }))),
     publishRemoteBatch: async (batchId: string | number, rowVersion: number | undefined, mode: 'IMMEDIATE' | 'SCHEDULED' = 'IMMEDIATE', scheduledTime?: string, fallbackToScheduled = true, failedTaskId?: string) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post(`/redemption-campaigns/batches/${batchId}/remote-publish`, { rowVersion, mode, scheduledTime, fallbackToScheduled }, { params: { failedTaskId } }))),

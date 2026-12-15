@@ -106,6 +106,7 @@ def _options(payload: ErpCompatibilityRemoteCreateRequest) -> RemoteCreationOpti
         login_ip_reward_limit=options.login_ip_reward_limit,
         check_register_ip=options.check_register_ip,
         register_ip_reward_limit=options.register_ip_reward_limit,
+        refresh_daily=options.refresh_daily,
     )
 
 

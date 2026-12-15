@@ -741,7 +741,7 @@ class RajAdminGiftCodeAdapter(ErpRedemptionRemoteAdapter):
             "gift_type": 1 if payload.gift_code is not None else 0,
             "user_type": 0 if not payload.label_ids else 1,
             "reward_condition_type": 0,
-            "refresh_flag": 0,
+            "refresh_flag": int(options.refresh_daily),
             "channel_type": 1,
             "agent_uid": 0,
             "clear_status": 0,
@@ -1036,7 +1036,7 @@ class RajAdminGiftCodeAdapter(ErpRedemptionRemoteAdapter):
             "gift_type": 1 if special_code is not None else 0,
             # Match the console default: audience tags apply without extra claim conditions.
             "reward_condition_type": 0,
-            "refresh_flag": 0,
+            "refresh_flag": int(options.refresh_daily),
             "flow_times": options.flow_times,
             "status": "2",
             "is_need_check_uuid": int(options.check_uuid),

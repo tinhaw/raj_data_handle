@@ -83,7 +83,7 @@ public class RemoteGiftCodeBackendClient {
             payload.put("gift_type", 1);
             payload.put("gift_code", input.giftCode());
             payload.put("reward_condition_type", 0);
-            payload.put("refresh_flag", 0);
+            payload.put("refresh_flag", flag(options.refreshDaily()));
         }
         payload.put("single_user_limit", options.singleUserLimit());
         payload.put("single_key_limit", options.singleKeyLimit());

@@ -61,9 +61,10 @@ async def test_create_rejects_invalid_receipts_without_lookup_or_replay(
         if request.url.path == "/api/system/login":
             return httpx.Response(200, json={"success": True, "data": {"token": "mock-session"}})
         if request.url.path == "/api/common/giftCodeConfig/save":
-            return httpx.Response(200, json={
-                "code": 200, "success": True, "message": message, "data": {"id": invalid_id}
-            })
+            return httpx.Response(
+                200,
+                json={"code": 200, "success": True, "message": message, "data": {"id": invalid_id}},
+            )
         raise AssertionError("An invalid create receipt must not trigger a lookup or another write")
 
     grant = ErpRemoteExecutionGrant(
@@ -122,11 +123,17 @@ def test_download_rejects_incomplete_duplicate_or_invalid_codes(codes, expected_
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "minimum,maximum,gift_code,lookup_status",
-    [("10", "10", None, 200), ("5.00", "7.00", "RW123ABC", 200), ("5", "7", "RW123ABC", 503)],
+    [
+        ("10", "10", None, 200),
+        ("5.00", "7.00", "RW123ABC", 200),
+        ("5", "7", "RW123ABC", 503),
+        ("1", "3", "0818raj1002", 200),
+    ],
 )
 async def test_http_adapter_maps_current_cloud_create_contract(
     minimum, maximum, gift_code, lookup_status
 ) -> None:
+    game = gift_code == "0818raj1002"
     captured: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -149,7 +156,7 @@ async def test_http_adapter_maps_current_cloud_create_contract(
                     200,
                     json={"success": False, "message": "领奖判断条件 字段是必须的"},
                 )
-            if captured.get("refresh_flag") != 0:
+            if captured.get("refresh_flag") != int(game):
                 return httpx.Response(
                     200,
                     json={"success": False, "message": "是否刷新每日兑换码配置 字段是必须的"},
@@ -192,7 +199,7 @@ async def test_http_adapter_maps_current_cloud_create_contract(
                 label_ids=(10, 20),
                 bonus_amount=Decimal(minimum),
                 bonus_max_amount=Decimal(maximum),
-                options=_options(),
+                options=replace(_options(), refresh_daily=game),
                 gift_code=gift_code,
             ),
         )
@@ -208,7 +215,7 @@ async def test_http_adapter_maps_current_cloud_create_contract(
         assert captured["key_number"] == "1"
         assert "gift_code" not in captured
     assert captured["reward_condition_type"] == 0
-    assert captured["refresh_flag"] == 0
+    assert captured["refresh_flag"] == int(game)
     assert captured["label_array"] == [10, 20]
     assert captured["no_label_array"] == []
     assert captured["channel_type"] == 1

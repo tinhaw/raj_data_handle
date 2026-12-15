@@ -376,7 +376,7 @@ public class RedemptionRecoveryService {
             issues.findRelatedBatchIds(r.getOwnerIssueId()).size(), read(r.getSnapshotJson(), Snapshot.class)); }
     private String specialCode(RedemptionCodeBatch b, RedemptionCodeIssue i) { return b.getRedemptionType() != null
             && b.getRedemptionType().usesSpecialCode() && Objects.equals(b.getRemoteKeyNumber(),1)
-            ? b.specialCode(i.getClaimDate(), i.getMinDepositAmount()) : null; }
+            ? b.specialCode(i) : null; }
     private void lockIssues(Long first, Long second) { for (Long id : java.util.stream.Stream.of(first, second).distinct().sorted().toList())
         em.refresh(issue(id), LockModeType.PESSIMISTIC_WRITE); }
     private RedemptionRecovery lockedRecovery(Long id) { var r = recovery(id); em.refresh(r, LockModeType.PESSIMISTIC_WRITE); return r; }

@@ -523,8 +523,8 @@ public class RedemptionRemoteOperationService {
         RedemptionCodeType type = batch.getRedemptionType();
         // Older multi-code batches still use their saved ordinary-code contract.
         String giftCode = type != null && type.usesSpecialCode() && options.keyNumber() == 1
-                ? batch.specialCode(issue.getClaimDate(), issue.getMinDepositAmount()) : null;
-        if (giftCode != null && issueRepository.countByBatchIdAndClaimDateAndMinDepositAmount(
+                ? batch.specialCode(issue) : null;
+        if (giftCode != null && type != RedemptionCodeType.MINI_GAME && issueRepository.countByBatchIdAndClaimDateAndMinDepositAmount(
                 batch.getId(), issue.getClaimDate(), issue.getMinDepositAmount()) > 1) {
             throw ApiException.conflict("DUPLICATE_SPECIAL_CODE", "同批次同日存在相同充值门槛，会生成重复的特殊兑换码");
         }
@@ -733,7 +733,7 @@ public class RedemptionRemoteOperationService {
         batch.setRemotePublishNote(limitNote(note + (scheduled ? "，发布时间：" + formatIndiaTime(scheduledTime) : "")));
         batch.setRemotePublishCancelledAt(null);
         batchRepository.save(batch);
-        issues.forEach(issue -> batchProgress.refreshRelated(issue.getId()));
+        batchProgress.refreshPublished(batch, issues);
         auditService.record("REDEMPTION_REMOTE_BATCH_PUBLISHED", "REDEMPTION_CODE_BATCH", batchId.toString(), null, null,
                 Map.of("remotePublishTaskId", publishTaskId, "remoteConnectionId", batch.getRemoteConnectionId()));
         return batchId;
@@ -949,7 +949,7 @@ public class RedemptionRemoteOperationService {
         if (created.isEmpty()) return;
         created.forEach(issue -> issue.setWorkflowStatus("PUBLISHED"));
         issueRepository.saveAll(created);
-        created.forEach(issue -> batchProgress.refreshRelated(issue.getId()));
+        batchProgress.refreshPublished(batch, created);
         batch.setRemotePublishNote(appendNote(batch.getRemotePublishNote(), "已核验远端发布完成，开始下载兑换码"));
         batchRepository.save(batch);
     }
@@ -1058,7 +1058,7 @@ public class RedemptionRemoteOperationService {
                 batch.getRemoteSingleUserLimit(), batch.getRemoteSingleKeyLimit(), batch.getRemoteRequireBindBankCard(),
                 batch.getRemoteRequireBindPhone(), batch.getRemoteCheckUuid(), batch.getRemoteUuidRewardLimit(),
                 batch.getRemoteCheckLoginIp(), batch.getRemoteLoginIpRewardLimit(), batch.getRemoteCheckRegisterIp(),
-                batch.getRemoteRegisterIpRewardLimit());
+                batch.getRemoteRegisterIpRewardLimit(), batch.getRedemptionType() == RedemptionCodeType.MINI_GAME);
     }
     private List<Long> labelIds(RedemptionCodeIssue issue) {
         try { return issue.getRemoteLabelIdsJson() == null ? List.of() : objectMapper.readValue(issue.getRemoteLabelIdsJson(), new TypeReference<List<Long>>() { }); }

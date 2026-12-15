@@ -639,7 +639,7 @@ async def put_account_tag_snapshot(
 async def get_account_reward_tier_preset(
     account_id: str,
     redemption_type: Literal[
-        "SEVEN_DAY_DEPOSIT", "PREVIOUS_DAY_DEPOSIT", "AGENT"
+        "SEVEN_DAY_DEPOSIT", "PREVIOUS_DAY_DEPOSIT", "AGENT", "TG_DELIVERY"
     ] = "SEVEN_DAY_DEPOSIT",
     _: AuthContext = Depends(require_erp_permission(ERP_PERMISSION_REDEMPTION_VIEW)),
     session: AsyncSession = Depends(get_db_session),
@@ -657,7 +657,7 @@ async def put_account_reward_tier_preset(
     account_id: str,
     payload: RewardTierPresetWrite,
     redemption_type: Literal[
-        "SEVEN_DAY_DEPOSIT", "PREVIOUS_DAY_DEPOSIT", "AGENT"
+        "SEVEN_DAY_DEPOSIT", "PREVIOUS_DAY_DEPOSIT", "AGENT", "TG_DELIVERY"
     ] = "SEVEN_DAY_DEPOSIT",
     auth: AuthContext = Depends(require_erp_permission(ERP_PERMISSION_REMOTE_ACCOUNT_MANAGE)),
     session: AsyncSession = Depends(get_db_session),

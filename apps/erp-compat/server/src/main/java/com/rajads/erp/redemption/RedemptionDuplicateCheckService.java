@@ -40,7 +40,7 @@ public class RedemptionDuplicateCheckService {
                            String taskNumber, String configurationId, String localStatus,
                            BigDecimal localRewardMin, BigDecimal localRewardMax, String reviewFingerprint) { }
     public record Review(@NotNull Boolean confirmed,
-                         @NotNull @Size(max=10000) Map<String, String> fingerprints) { }
+                         @NotNull @Size(max=100000) Map<String, String> fingerprints) { }
     public record Result(int checkedCodes, boolean remoteChecked, List<Conflict> conflicts, boolean reviewConfirmed) {
         public Result(int checkedCodes, boolean remoteChecked, List<Conflict> conflicts) {
             this(checkedCodes, remoteChecked, conflicts, false);
@@ -64,7 +64,7 @@ public class RedemptionDuplicateCheckService {
                     || issue.getRemoteReferenceId() != null || issue.getRemoteCreateReceiptId() != null
                     || issue.getRemoteDeletionState() != null || RemoteConfigurationIds.needsReconciliation(issue)
                     || !Set.of("PENDING_CREATION", "FAILED").contains(Objects.toString(issue.getWorkflowStatus(), ""))) continue;
-            wanted.add(new Key(issue.getRemoteMarketId(), member.specialCode(issue.getClaimDate(), issue.getMinDepositAmount()).toLowerCase(Locale.ROOT)));
+            wanted.add(new Key(issue.getRemoteMarketId(), member.specialCode(issue).toLowerCase(Locale.ROOT)));
         }
         var conflicts = localConflicts(wanted, null);
         return new Result(wanted.size(), false, conflicts, savedReview(batch.getTaskId()) != null);
@@ -106,10 +106,57 @@ public class RedemptionDuplicateCheckService {
         } catch (java.io.IOException | RuntimeException ignored) { return null; }
     }
 
+    private Set<String> reservedGameCodes(LocalDate from, LocalDate to, Set<Long> markets) {
+        return new HashSet<>(jdbc.queryForList("""
+                select distinct game_code from erp_compat_redemption_code_issues
+                 where claim_date between :start and :end and game_code <> '' and remote_market_id in (:markets)
+                   and workflow_status = 'PENDING_CREATION' and remote_configuration_id is null
+                   and remote_reference_id is null and remote_create_receipt_id is null
+                """, Map.of("start", from, "end", to, "markets", markets), String.class));
+    }
+
+    void requireUnreserved(MiniGameCodes.Create plan) {
+        var first = plan.groups().getFirst();
+        var markets = new HashSet<Long>();
+        plan.groups().forEach(g -> markets.add(g.remoteMarketId()));
+        var pending = reservedGameCodes(first.claimDateFrom(), first.claimDateTo(), markets);
+        if (plan.codes().values().stream().anyMatch(day -> !Collections.disjoint(pending, day)))
+            throw ApiException.conflict("MINI_GAME_RESERVED", "部分码串已分配给其他待创建任务，请重新生成");
+    }
+
+    public MiniGameCodes.Preview previewGame(MiniGameCodes.Draft draft) {
+        long days = ChronoUnit.DAYS.between(draft.from(), draft.to()) + 1;
+        if (days < 1 || days > 366) throw ApiException.badRequest("INVALID_DATE_RANGE", "请选择有效的兑换日期范围");
+        var used = new HashSet<>(jdbc.queryForList("""
+                select distinct game_code from erp_compat_redemption_code_issues
+                where claim_date between :start and :end and game_code <> '' and remote_market_id in (:markets)
+                """, Map.of("start", draft.from(), "end", draft.to(), "markets", draft.marketIds()), String.class));
+        var pending = reservedGameCodes(draft.from(), draft.to(), draft.marketIds());
+        var plan = new LinkedHashMap<LocalDate, List<String>>();
+        var conflicts = new ArrayList<Conflict>();
+        var wanted = new LinkedHashSet<Key>();
+        for (var day = draft.from(); !day.isAfter(draft.to()); day = day.plusDays(1)) {
+            var codes = MiniGameCodes.draw(day, draft.dailyCount(), used, pending);
+            plan.put(day, codes);
+            // One remote directory scan per market for up to 10,000 codes across all dates.
+            if (wanted.size() + codes.size() * 4 > 40000) {
+                conflicts.addAll(checkCodes(wanted, draft.checkRemote()).conflicts());
+                wanted.clear();
+            }
+            for (var market : draft.marketIds()) for (String code : codes) wanted.add(new Key(market, code));
+        }
+        conflicts.addAll(checkCodes(wanted, draft.checkRemote()).conflicts());
+        return new MiniGameCodes.Preview(plan, new Result(Math.toIntExact(days * draft.dailyCount() * 4),
+                draft.checkRemote(), conflicts));
+    }
+
     public Result check(Request request) {
-        var wanted = requestedCodes(request.markets());
+        return checkCodes(requestedCodes(request.markets()), request.checkRemote());
+    }
+
+    private Result checkCodes(Set<Key> wanted, boolean checkRemote) {
         var conflicts = new ArrayList<>(localConflicts(wanted, null));
-        if (request.checkRemote() && !wanted.isEmpty()) {
+        if (checkRemote && !wanted.isEmpty()) {
             var client = executor.getIfAvailable();
             if (client == null) throw ApiException.conflict("REMOTE_DUPLICATE_CHECK_UNAVAILABLE", "远端查重服务不可用，本次未创建配置");
             // One directory check per market, shared by every code in this draft.
@@ -124,7 +171,7 @@ public class RedemptionDuplicateCheckService {
                 }
             }
         }
-        return new Result(wanted.size(), request.checkRemote() && !wanted.isEmpty(), List.copyOf(conflicts));
+        return new Result(wanted.size(), checkRemote && !wanted.isEmpty(), List.copyOf(conflicts));
     }
 
     /** Recheck local facts at execution time, so bypassing or racing the draft preview cannot auto-reuse a code. */
@@ -142,7 +189,7 @@ public class RedemptionDuplicateCheckService {
         // Prefer the durable task acknowledgement over a stale browser payload. Remote write
         // permissions, deletion guards, unknown receipts and reward readback remain independent.
         if (savedReview(batch.getTaskId()) != null) return;
-        String code = batch.specialCode(issue.getClaimDate(), issue.getMinDepositAmount());
+        String code = batch.specialCode(issue);
         var found = localConflicts(Set.of(new Key(issue.getRemoteMarketId(), code.toLowerCase(Locale.ROOT))), issueId);
         if (!found.isEmpty()) {
             if (covers(review, found)) {
@@ -164,6 +211,8 @@ public class RedemptionDuplicateCheckService {
         for (var request : requests) {
             long days = ChronoUnit.DAYS.between(request.from(), request.to());
             if (days < 0 || days > 365) throw ApiException.badRequest("INVALID_DATE_RANGE", "查重日期范围须在 366 天以内");
+            if (request.redemptionType() == RedemptionCodeType.MINI_GAME)
+                throw ApiException.badRequest("MINI_GAME_PLAN", "请使用小游戏四盘口查重");
             if (!request.redemptionType().usesSpecialCode()) continue;
             for (LocalDate date = request.from(); !date.isAfter(request.to()); date = date.plusDays(1)) {
                 for (var deposit : request.deposits()) {
@@ -178,12 +227,19 @@ public class RedemptionDuplicateCheckService {
 
     private List<Conflict> localConflicts(Set<Key> wanted, Long excludedIssue) {
         if (wanted.isEmpty()) return List.of();
+        if (wanted.size() > 20000) {
+            var list = new ArrayList<>(wanted);
+            var result = new ArrayList<Conflict>();
+            for (int i = 0; i < list.size(); i += 20000)
+                result.addAll(localConflicts(new LinkedHashSet<>(list.subList(i, Math.min(list.size(), i + 20000))), excludedIssue));
+            return result;
+        }
         var params = Map.of("markets", wanted.stream().map(Key::marketId).distinct().toList(),
                 "codes", wanted.stream().map(Key::code).distinct().toList());
         // Scalar rows avoid loading inventories and shared-task graphs. No remote registry/session is accessed.
         var rows = jdbc.queryForList("""
                 select i.id, i.remote_market_id, i.batch_id, i.claim_date, i.min_deposit_amount,
-                       i.redemption_code, c.code as stored_code, i.remote_configuration_id,
+                       i.game_code, i.redemption_code, c.code as stored_code, i.remote_configuration_id,
                        i.workflow_status, i.remote_error, i.remote_group_key, i.remote_deletion_state, i.bonus_amount, i.bonus_max_amount,
                        b.redemption_type, b.special_code_naming, b.remote_key_number, t.task_date, t.daily_sequence
                   from erp_compat_redemption_code_issues i
@@ -191,7 +247,7 @@ public class RedemptionDuplicateCheckService {
                   left join erp_compat_redemption_code_tasks t on t.id=b.task_id
                   left join erp_compat_redemption_issue_codes c on c.issue_id=i.id
                  where i.remote_market_id in (:markets) and i.reused_from_issue_id is null
-                   and (lower(i.redemption_code) in (:codes) or lower(c.code) in (:codes)
+                   and (i.game_code in (:codes) or lower(i.redemption_code) in (:codes) or lower(c.code) in (:codes)
                         or (i.redemption_code is null and c.code is null and b.remote_key_number=1
                             and b.redemption_type in ('SEVEN_DAY_DEPOSIT','PREVIOUS_DAY_DEPOSIT')))
                    and (i.remote_configuration_id is not null or i.remote_create_receipt_id is not null
@@ -205,11 +261,12 @@ public class RedemptionDuplicateCheckService {
             Long id = number(row, "id");
             if (Objects.equals(id, excludedIssue)) continue;
             var codes = new LinkedHashSet<String>();
+            if (row.get("game_code") instanceof String game && !game.isEmpty()) codes.add(game);
             if (row.get("redemption_code") != null) codes.add(row.get("redemption_code").toString());
             if (row.get("stored_code") != null) codes.add(row.get("stored_code").toString());
             if (codes.isEmpty() && Objects.equals(number(row, "remote_key_number"), 1L) && row.get("redemption_type") != null) {
                 var type = RedemptionCodeType.valueOf(row.get("redemption_type").toString());
-                if (type.usesSpecialCode()) codes.add(type.specialCode(date(row, "claim_date"), (BigDecimal) row.get("min_deposit_amount"),
+                if (type != RedemptionCodeType.MINI_GAME && type.usesSpecialCode()) codes.add(type.specialCode(date(row, "claim_date"), (BigDecimal) row.get("min_deposit_amount"),
                         RedemptionCodeNaming.valueOf(Objects.toString(row.get("special_code_naming"), "ORIGINAL"))));
             }
             Long marketId = number(row, "remote_market_id");

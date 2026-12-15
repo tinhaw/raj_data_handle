@@ -22,7 +22,9 @@ public interface RedemptionCodeIssueRepository extends JpaRepository<RedemptionC
     @Query("select i.remoteConfigurationId as configurationId, i.remoteReferenceId as referenceId, "
             + "i.remoteCreateReceiptId as receiptId, i.remoteError as error "
             + "from RedemptionCodeIssue i, RedemptionCodeBatch b "
-            + "where i.batchId = b.id and b.taskId = :taskId")
+            + "where i.batchId = b.id and b.taskId = :taskId "
+            + "and (i.remoteConfigurationId is not null or i.remoteReferenceId is not null "
+            + "or i.remoteCreateReceiptId is not null or i.remoteError is not null)")
     List<CreationReceipt> findCreationReceiptsByTaskId(@Param("taskId") Long taskId);
 
     interface CampaignCount {
@@ -54,7 +56,7 @@ public interface RedemptionCodeIssueRepository extends JpaRepository<RedemptionC
             + "where i.batchId = b.id and i.remoteMarketId = :marketId and i.id <> :issueId "
             + "and i.reusedFromIssue is null and (lower(i.redemptionCode) = :code or lower(code.value) = :code "
             + "or (i.redemptionCode is null and i.codes is empty and b.redemptionType = :type and b.remoteKeyNumber = 1 "
-            + "and month(i.claimDate) = :month and day(i.claimDate) = :day and i.minDepositAmount = :deposit "
+            + "and (i.gameCode = '' or i.gameCode = :code) and month(i.claimDate) = :month and day(i.claimDate) = :day and i.minDepositAmount = :deposit "
             + "and (i.minDepositAmount <> 10000 or b.specialCodeNaming = :naming)))")
     List<RedemptionCodeIssue> findReuseCandidates(@Param("marketId") Long marketId, @Param("issueId") Long issueId,
             @Param("code") String code, @Param("type") RedemptionCodeType type,
@@ -72,6 +74,11 @@ public interface RedemptionCodeIssueRepository extends JpaRepository<RedemptionC
 
     @Query("select distinct i.batchId from RedemptionCodeIssue i where i.id = :ownerId or i.reusedFromIssue.id = :ownerId")
     List<Long> findRelatedBatchIds(@Param("ownerId") Long ownerId);
+
+    boolean existsByBatchIdAndWorkflowStatusAndReusedFromIssueIsNull(Long batchId, String status);
+
+    @Query("select distinct i.batchId from RedemptionCodeIssue i where i.reusedFromIssue.batchId = :batchId")
+    List<Long> findReferencingBatchIds(@Param("batchId") Long batchId);
 
     boolean existsByCampaignId(Long campaignId);
     boolean existsByCampaignIdAndClaimDateBetween(Long campaignId, LocalDate from, LocalDate to);

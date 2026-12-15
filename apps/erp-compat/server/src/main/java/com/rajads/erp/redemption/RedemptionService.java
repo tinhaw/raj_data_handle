@@ -8,6 +8,7 @@ import com.rajads.erp.identity.CurrentUser;
 import com.rajads.erp.identity.AuthUser;
 import com.rajads.erp.shared.ApiException;
 import com.rajads.erp.shared.DecimalUtils;
+import jakarta.persistence.EntityManager;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -43,6 +44,7 @@ public class RedemptionService {
     private final RedemptionCodeStorage codeStorage;
     private final RedemptionBatchProgress batchProgress;
     private final RedemptionDuplicateCheckService duplicateChecks;
+    private final EntityManager entityManager;
 
     @Transactional(readOnly = true)
     public List<RedemptionDtos.CampaignResponse> campaigns() {
@@ -206,6 +208,32 @@ public class RedemptionService {
     /** Create the campaign and its first remote batch together for the code-group generation screen. */
     @Transactional
     public RedemptionDtos.BatchDetailResponse createCodeGroup(RedemptionDtos.CodeGroupCreateRequest request) {
+        return createCodeGroup(request, null);
+    }
+
+    @Transactional
+    public List<Long> createGame(MiniGameCodes.Create plan) {
+        MiniGameCodes.validate(plan);
+        var first = plan.groups().getFirst();
+        if (taskRepository.findByGroupingKey("group:" + first.exportGroupKey().trim()).isPresent())
+            throw ApiException.conflict("MINI_GAME_EXISTS", "该小游戏任务已保存，请刷新后继续原任务");
+        // Task creation holds the daily allocator lock through commit. Recheck stale previews under that lock.
+        createTask("group:" + first.exportGroupKey().trim());
+        duplicateChecks.requireUnreserved(plan);
+        var ids = new ArrayList<Long>();
+        for (var group : plan.groups()) {
+            var detail = createCodeGroup(group, plan.codes());
+            ids.add(detail.batch().id());
+        }
+        // Review the whole task only once all four batches exist, before any remote operation.
+        if (first.duplicateReview() != null) duplicateChecks.confirmTaskReview(ids.getFirst(), first.duplicateReview());
+        else if (!duplicateChecks.checkPendingTask(ids.getFirst()).conflicts().isEmpty())
+            throw ApiException.conflict("LOCAL_REDEMPTION_DUPLICATE", "出现新的同码记录，请重新查重确认");
+        return ids;
+    }
+
+    private RedemptionDtos.BatchDetailResponse createCodeGroup(RedemptionDtos.CodeGroupCreateRequest request,
+                                                               Map<LocalDate, List<String>> gameCodes) {
         RedemptionRemoteDirectory.Account selectedConnection = remoteDirectory.selectEnabledForMarket(request.remoteMarketId());
         RedemptionCodeType redemptionType = request.redemptionType() == null ? RedemptionCodeType.SEVEN_DAY_DEPOSIT : request.redemptionType();
         RedemptionCodeTask task = resolveTask(request.exportGroupKey());
@@ -232,12 +260,12 @@ public class RedemptionService {
         RedemptionDtos.BatchDetailResponse detail = createManualBatch(new RedemptionDtos.ManualBatchCreateRequest(
                 campaign.getId(), request.claimDateFrom(), request.claimDateTo(),
                 request.validFromDayOffset(), request.validToDayOffset(), selectedConnection.id(),
-                tierLabelIds, request.remoteOptions(), redemptionType, request.specialCodeNaming()), task.getId());
+                tierLabelIds, request.remoteOptions(), redemptionType, request.specialCodeNaming()), task.getId(), gameCodes);
         if (request.exportGroupKey() != null && !request.exportGroupKey().isBlank()) {
             RedemptionCodeBatch batch = requireBatch(detail.batch().id());
             batch.setExportGroupKey(request.exportGroupKey().trim());
             batchRepository.save(batch);
-            detail = batchDetail(batch);
+            if (gameCodes == null) detail = batchDetail(batch);
         }
         auditService.record("REDEMPTION_CODE_GROUP_CREATED", "REDEMPTION_CODE_BATCH", detail.batch().id().toString(), null, null,
                 Map.of("campaignCode", campaign.getCode(), "claimDateFrom", request.claimDateFrom().toString(),
@@ -245,7 +273,7 @@ public class RedemptionService {
                         "redemptionType", redemptionType.name(), "specialCodeNaming", detail.batch().specialCodeNaming().name(),
                         "remoteMarketId", request.remoteMarketId(),
                         "remoteConnectionId", selectedConnection.id()));
-        if (request.duplicateReview() != null) duplicateChecks.confirmTaskReview(detail.batch().id(), request.duplicateReview());
+        if (gameCodes == null && request.duplicateReview() != null) duplicateChecks.confirmTaskReview(detail.batch().id(), request.duplicateReview());
         return detail;
     }
 
@@ -256,10 +284,13 @@ public class RedemptionService {
      */
     @Transactional
     public RedemptionDtos.BatchDetailResponse createManualBatch(RedemptionDtos.ManualBatchCreateRequest request) {
-        return createManualBatch(request, createStandaloneTask().getId());
+        return createManualBatch(request, createStandaloneTask().getId(), null);
     }
 
-    private RedemptionDtos.BatchDetailResponse createManualBatch(RedemptionDtos.ManualBatchCreateRequest request, Long taskId) {
+    private RedemptionDtos.BatchDetailResponse createManualBatch(RedemptionDtos.ManualBatchCreateRequest request, Long taskId,
+                                                                  Map<LocalDate, List<String>> gameCodes) {
+        if ((request.redemptionType() == RedemptionCodeType.MINI_GAME) != (gameCodes != null))
+            throw ApiException.badRequest("MINI_GAME_PLAN", "小游戏须从四盘口共用码串计划创建");
         requireRange(request.claimDateFrom(), request.claimDateTo(), 366, "创建批次");
         int validFromDayOffset = request.validFromDayOffset() == null ? 0 : request.validFromDayOffset();
         int validToDayOffset = request.validToDayOffset() == null ? 0 : request.validToDayOffset();
@@ -294,11 +325,15 @@ public class RedemptionService {
         batch.setRedemptionType(redemptionType);
         var naming = redemptionType.usesSpecialCode()
                 ? RedemptionCodeNaming.effective(request.specialCodeNaming()) : RedemptionCodeNaming.ORIGINAL;
-        if (batchRepository.findByTaskIdOrderByIdAsc(taskId).stream()
+        var members = batchRepository.findByTaskIdOrderByIdAsc(taskId);
+        if (members.stream().anyMatch(m -> (m.getRedemptionType() == RedemptionCodeType.MINI_GAME) != (gameCodes != null)))
+            throw ApiException.conflict("MINI_GAME_GROUP", "小游戏不能和其他业务模板共用任务");
+        if (members.stream()
                 .anyMatch(member -> member.getSpecialCodeNaming() != naming))
             throw ApiException.conflict("TASK_CODE_NAMING_MISMATCH", "同一任务的各盘口必须使用相同的码串命名方式");
         batch.setSpecialCodeNaming(naming);
-        batch.setExpectedCodeCount(Math.multiplyExact(dates, tiers.size()));
+        batch.setExpectedCodeCount(gameCodes == null ? Math.multiplyExact(dates, tiers.size())
+                : gameCodes.values().stream().mapToInt(List::size).sum());
         batch.setRemoteConnectionId(remoteConnection == null ? null : remoteConnection.id());
         batch.setTaskId(task.getId());
         if (remoteConnection != null) applyRemoteOptions(batch, request.remoteOptions());
@@ -307,12 +342,48 @@ public class RedemptionService {
         batch = batchRepository.save(batch);
 
         List<RedemptionCodeIssue> tasks = new ArrayList<>();
+        if (redemptionType == RedemptionCodeType.TG_DELIVERY) {
+            if (remoteConnection == null) throw ApiException.badRequest("TG_MARKET_REQUIRED", "TG投放专用需要选择盘口");
+            int locked = entityManager.createNativeQuery("update erp_compat_tg_sequence_lock set version = version + 1 where id = 1")
+                    .executeUpdate();
+            if (locked != 1) throw new IllegalStateException("TG sequence allocator is not initialized");
+        }
         for (LocalDate date = request.claimDateFrom(); !date.isAfter(request.claimDateTo()); date = date.plusDays(1)) {
+            if (gameCodes != null) {
+                for (String code : gameCodes.get(date)) {
+                    var issue = newIssue(campaign, tiers.getFirst(), date);
+                    issue.setGameCode(code);
+                    issue.setBatchId(batch.getId());
+                    issue.setRemoteMarketId(remoteConnection.marketId());
+                    issue.setRemoteLabelIdsJson("[]");
+                    tasks.add(issue);
+                }
+                continue;
+            }
+            int tgSequence = 0;
+            if (redemptionType == RedemptionCodeType.TG_DELIVERY) {
+                var previous = entityManager.createNativeQuery("select last_sequence from erp_compat_tg_sequence_counters "
+                                + "where market_id = :market and claim_date = :date")
+                        .setParameter("market", remoteConnection.marketId()).setParameter("date", date).getResultList();
+                if (previous.isEmpty()) {
+                    entityManager.createNativeQuery("insert into erp_compat_tg_sequence_counters "
+                                    + "(market_id, claim_date, last_sequence) values (:market, :date, :last)")
+                            .setParameter("market", remoteConnection.marketId()).setParameter("date", date)
+                            .setParameter("last", tiers.size()).executeUpdate();
+                } else {
+                    tgSequence = ((Number) previous.get(0)).intValue();
+                    entityManager.createNativeQuery("update erp_compat_tg_sequence_counters set last_sequence = :last "
+                                    + "where market_id = :market and claim_date = :date")
+                            .setParameter("market", remoteConnection.marketId()).setParameter("date", date)
+                            .setParameter("last", Math.addExact(tgSequence, tiers.size())).executeUpdate();
+                }
+            }
             for (RedemptionCampaignTier tier : tiers) {
                 if (specialCodes != null && !specialCodes.add(batch.specialCode(date, tier.getMinDepositAmount()))) {
                     throw ApiException.badRequest("DUPLICATE_SPECIAL_CODE", "所选日期和充值门槛会生成重复的特殊兑换码，请调整档位或日期范围");
                 }
                 RedemptionCodeIssue issue = newIssue(campaign, tier, date);
+                if (redemptionType == RedemptionCodeType.TG_DELIVERY) issue.setTgSequence(++tgSequence);
                 issue.setBatchId(batch.getId());
                 if (remoteConnection != null) issue.setRemoteMarketId(remoteConnection.marketId());
                 issue.setWorkflowStatus("PENDING_CREATION");
@@ -325,6 +396,8 @@ public class RedemptionService {
                 Map.of("campaignCode", campaign.getCode(), "claimDateFrom", request.claimDateFrom().toString(),
                         "claimDateTo", request.claimDateTo().toString(), "expectedCodeCount", batch.getExpectedCodeCount(),
                         "remoteConnectionId", batch.getRemoteConnectionId() == null ? "" : batch.getRemoteConnectionId().toString()));
+        if (gameCodes != null)
+            return new RedemptionDtos.BatchDetailResponse(batchResponse(batch), List.of(), false);
         return batchDetail(batch);
     }
 
@@ -573,6 +646,22 @@ public class RedemptionService {
         if (exportGroupKey == null || exportGroupKey.isBlank()) throw ApiException.badRequest("EXPORT_GROUP_REQUIRED", "请提供导出组标识");
         List<RedemptionCodeBatch> batches = batchRepository.findByExportGroupKeyOrderByCreatedAtAsc(exportGroupKey.trim());
         if (batches.isEmpty()) throw ApiException.notFound("兑换码多盘口导出组");
+        if (batches.stream().anyMatch(b -> b.getRedemptionType() == RedemptionCodeType.MINI_GAME)) {
+            if (batches.size() != 4 || batches.stream().anyMatch(b -> b.getRedemptionType() != RedemptionCodeType.MINI_GAME
+                    || !Objects.equals(b.getTaskId(), batches.getFirst().getTaskId())))
+                throw ApiException.conflict("MINI_GAME_INCOMPLETE", "小游戏需要同一任务的四个盘口全部入库后才能导出");
+            Set<Long> markets = new HashSet<>();
+            for (var batch : batches) {
+                var rows = issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.getId());
+                if (rows.isEmpty() || rows.size() != batch.getExpectedCodeCount() || !markets.add(rows.getFirst().getRemoteMarketId())
+                        || rows.stream().anyMatch(i -> !i.getRemoteMarketId().equals(rows.getFirst().getRemoteMarketId())
+                        || !"CODE_IMPORTED".equals(i.getEffectiveWorkflowStatus()) || RemoteConfigurationIds.needsReconciliation(i)
+                        || !RemoteConfigurationIds.isValid(i.configurationOwner().getRemoteConfigurationId())
+                        || !Objects.equals(i.configurationOwner().getRemoteConfigurationId(), i.configurationOwner().getInventoryConfigurationId())
+                        || !i.getEffectiveCodes().equals(List.of(batch.specialCode(i)))))
+                    throw ApiException.conflict("MINI_GAME_INCOMPLETE", "小游戏存在未入库或码串不一致的配置，请核对四个盘口");
+            }
+        }
         return batches.stream().map(this::batchDetail).toList();
     }
 
@@ -696,6 +785,10 @@ public class RedemptionService {
         if (request == null) throw ApiException.badRequest("REMOTE_BATCH_OPTIONS_REQUIRED", "请填写本批次的远端创建参数");
         if (batch.getRedemptionType().usesSpecialCode() && !Integer.valueOf(1).equals(request.keyNumber())) {
             throw ApiException.badRequest("SPECIAL_CODE_COUNT", "特殊兑换码每组只能生成 1 个码");
+        }
+        if (batch.getRedemptionType() == RedemptionCodeType.TG_DELIVERY
+                && (request.keyNumber() == null || request.keyNumber() < 1 || request.keyNumber() > 100)) {
+            throw ApiException.badRequest("TG_CODE_COUNT", "TG投放专用每组兑换码数量须为 1–100");
         }
         batch.setRemotePublishEnvironment(request.publishEnvironment());
         batch.setRemoteFlowTimes(request.flowTimes());

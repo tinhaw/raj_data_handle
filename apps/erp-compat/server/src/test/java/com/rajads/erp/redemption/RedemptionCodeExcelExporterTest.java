@@ -51,9 +51,16 @@ class RedemptionCodeExcelExporterTest {
                 BigDecimal.valueOf(5), day, day.minusDays(7), day.minusDays(1), String.join("\n", codes),
                 "GENERATED", null, null, null, 0L, BigDecimal.valueOf(5), 1L, "CODE_IMPORTED", "cfg-multi", null, List.of());
         for (var type : RedemptionCodeType.values()) {
+            if (type == RedemptionCodeType.MINI_GAME) {
+                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        exporter.export(campaign, List.of(issue), day, day, "RajWin", type))
+                        .isInstanceOf(com.rajads.erp.shared.ApiException.class)
+                        .hasMessageContaining("四个盘口");
+                continue;
+            }
             byte[] file = exporter.export(campaign, List.of(issue), day, day, "RajWin", type);
             try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(file))) {
-                int firstRow = type == RedemptionCodeType.AGENT ? 2 : type == RedemptionCodeType.PREVIOUS_DAY_DEPOSIT ? 3 : 4;
+                int firstRow = type == RedemptionCodeType.TG_DELIVERY ? 1 : type == RedemptionCodeType.AGENT ? 2 : type == RedemptionCodeType.PREVIOUS_DAY_DEPOSIT ? 3 : 4;
                 int step = type == RedemptionCodeType.SEVEN_DAY_DEPOSIT ? 2 : 1;
                 for (int index = 0; index < codes.size(); index++) {
                     assertThat(workbook.getSheetAt(0).getRow(firstRow + index * step).getCell(1).getStringCellValue())
@@ -78,6 +85,33 @@ class RedemptionCodeExcelExporterTest {
         }
         try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(exporter.exportMultiMarket(List.of(markets.get(1), markets.get(0)))))) {
             assertThat(workbook.getSheet("All").getPhysicalNumberOfRows()).isGreaterThan(5);
+        }
+    }
+
+    @Test
+    void tgExportListsEveryCodeWithItsConfigurationAndMarket() throws Exception {
+        var day = LocalDate.of(2026, 12, 11);
+        var tier = new RedemptionDtos.TierResponse(7L, "全部用户", BigDecimal.ZERO,
+                BigDecimal.valueOf(17), BigDecimal.valueOf(27), 1, 0L);
+        var campaign = new RedemptionDtos.CampaignResponse(1L, "TG", "TG投放专用", "ACTIVE", 7,
+                null, List.of(tier), 100, 0, 0L, null, null);
+        var codes = java.util.stream.IntStream.rangeClosed(1, 100).mapToObj(i -> "CODE-" + i).toList();
+        var issue = new RedemptionDtos.CodeIssueResponse(9L, 1L, 7L, "全部用户", BigDecimal.ZERO,
+                BigDecimal.valueOf(17), day, day.minusDays(7), day.minusDays(1), String.join("\n", codes),
+                "GENERATED", null, null, null, 0L, BigDecimal.valueOf(27), 1L, "CODE_IMPORTED", "123", null,
+                List.of(), "TG投放专用121101", "TG投放专用121101");
+        var markets = List.of(
+                new RedemptionCodeExcelExporter.MarketSheet("RajWin", campaign, RedemptionCodeType.TG_DELIVERY, List.of(issue), day, day),
+                new RedemptionCodeExcelExporter.MarketSheet("RajLuck", campaign, RedemptionCodeType.TG_DELIVERY, List.of(issue), day, day));
+        try (var workbook = new XSSFWorkbook(new ByteArrayInputStream(exporter.exportMultiMarket(markets)))) {
+            assertThat(workbook.getNumberOfSheets()).isEqualTo(3);
+            var sheet = workbook.getSheet("RajWin");
+            assertThat(sheet.getRow(0).getCell(1).getStringCellValue()).isEqualTo("兑换码");
+            assertThat(sheet.getRow(1).getCell(2).getStringCellValue()).isEqualTo("TG投放专用121101");
+            assertThat(sheet.getRow(1).getCell(3).getStringCellValue()).isEqualTo("RajWin");
+            assertThat(sheet.getRow(100).getCell(1).getStringCellValue()).isEqualTo("CODE-100");
+            assertThat(workbook.getSheet("All").getRow(1).getCell(1).getStringCellValue()).isEqualTo("CODE-1");
+            assertThat(workbook.getSheet("All").getRow(105).getCell(3).getStringCellValue()).isEqualTo("RajLuck");
         }
     }
 

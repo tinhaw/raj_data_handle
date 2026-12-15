@@ -314,6 +314,25 @@ public class UnifiedRedemptionRemoteExecutorClient {
 
     public PublicationVerification verifyPublication(Long accountId, Long batchId, String taskId,
             String environment, List<ConfigurationReference> configurations) {
+        // The unified verification contract accepts up to 1,000 references per request.
+        if (configurations.size() > 1000) {
+            var combined = new java.util.ArrayList<ConfigurationVerification>();
+            PublicationVerification last = null;
+            for (int start = 0; start < configurations.size(); start += 1000) {
+                var page = configurations.subList(start, Math.min(start + 1000, configurations.size()));
+                last = verifyPublication(accountId, batchId, taskId, environment, page);
+                if (!"COMPLETED".equals(last.publicationState()) || last.configurationError() != null)
+                    return new PublicationVerification(taskId, last.remoteStatus(), last.publicationState(),
+                            last.canCancel(), List.of(), last.checkedAt(), last.configurationError());
+                if (last.configurations().size() != page.size() || !last.configurations().stream()
+                        .map(ConfigurationVerification::configurationId).toList().equals(page.stream()
+                                .map(ConfigurationReference::configuration_id).toList()))
+                    throw new CompatibilityIdentityUnavailableException("分批核验返回的配置身份不完整");
+                combined.addAll(last.configurations());
+            }
+            return new PublicationVerification(taskId, last.remoteStatus(), last.publicationState(), false,
+                    List.copyOf(combined), last.checkedAt(), null);
+        }
         JsonNode body = postJson("/verify", Map.of("account_id", accountId, "batch_id", batchId,
                 "remote_publish_task_id", taskId, "publish_environment", environment, "configurations", configurations),
                 "远端状态核验被拒绝", "UNIFIED_REMOTE_VERIFY_REJECTED", "远端状态暂时无法核验");
@@ -376,6 +395,7 @@ public class UnifiedRedemptionRemoteExecutorClient {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("publish_environment", options.publishEnvironment());
         result.put("flow_times", options.flowTimes());
+        if (options.refreshDaily()) result.put("refresh_daily", true);
         result.put("activity_recharge", options.activityRecharge());
         result.put("activity_recharge_count", options.activityRechargeCount());
         result.put("activity_id", options.activityId());

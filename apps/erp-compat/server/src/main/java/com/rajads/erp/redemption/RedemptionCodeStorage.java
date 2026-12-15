@@ -30,6 +30,10 @@ public class RedemptionCodeStorage {
         if (issue.getReusedFromIssue() != null) throw new IllegalArgumentException("Only a canonical owner may store codes");
         int expected = RedemptionRemoteOperationService.effectiveKeyNumber(issue, batch);
         List<String> codes = values.stream().map(String::trim).toList();
+        if (batch.getRedemptionType() == RedemptionCodeType.MINI_GAME
+                && !codes.equals(List.of(batch.specialCode(issue)))) {
+            throw ApiException.conflict("MINI_GAME_CODE_MISMATCH", "小游戏兑换码与创建时的码串不一致，不能入库");
+        }
         if (codes.size() != expected) throw ApiException.badRequest("REDEMPTION_CODE_COUNT_MISMATCH",
                 "每组应有 " + expected + " 个兑换码，实际收到 " + codes.size() + " 个");
         if (codes.stream().anyMatch(code -> code.isBlank() || code.length() > 255 || code.contains("\n") || code.contains("\r"))) {
@@ -102,11 +106,12 @@ public class RedemptionCodeStorage {
 
     private static boolean eligibleCode(RedemptionCodeIssue issue, RedemptionCodeBatch batch, String code) {
         if (batch == null) return false;
-        if (batch.getRedemptionType() == RedemptionCodeType.AGENT) return true;
+        if (batch.getRedemptionType() == RedemptionCodeType.AGENT
+                || batch.getRedemptionType() == RedemptionCodeType.TG_DELIVERY) return true;
         return batch.getRedemptionType().usesSpecialCode()
                 && Objects.equals(batch.getRemoteKeyNumber(), 1) && issue.getClaimDate() != null
                 && issue.getMinDepositAmount() != null
-                && batch.specialCode(issue.getClaimDate(), issue.getMinDepositAmount()).equalsIgnoreCase(code);
+                && batch.specialCode(issue).equalsIgnoreCase(code);
     }
 
     private static boolean nativeId(String value) { return value != null && value.matches("[1-9][0-9]*"); }

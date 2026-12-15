@@ -80,7 +80,7 @@ def remote_read():
     }
 
 
-async def check(data, grant=None):
+async def check(data, grant=None, payload=None):
     requests = []
 
     def handler(request):
@@ -101,7 +101,7 @@ async def check(data, grant=None):
     ) as adapter:
         adapter._token = "test-only-session"
         result = await adapter.check_reusable_configuration(
-            payload=expectation(),
+            payload=payload or expectation(),
             grant=grant
             or ErpRemoteAccountReadGrant(
                 account_id="fixture-account",
@@ -112,6 +112,26 @@ async def check(data, grant=None):
         )
     assert requests == [("GET", "/api/common/giftCodeConfig/read/3403")]
     return result
+
+
+@pytest.mark.asyncio
+async def test_mini_game_readback_requires_daily_refresh_and_single_claim():
+    payload = expectation()
+    payload.gift_code = "1112raj1040"
+    payload.options.refresh_daily = True
+    payload.options.single_key_limit = 1
+    facts = {
+        **remote_read(),
+        "gift_code": payload.gift_code,
+        "single_key_limit": 1,
+        "refresh_flag": 1,
+    }
+    assert (await check(facts, payload=payload)).matched
+    facts.update(refresh_flag=0, single_key_limit=2)
+    assert set((await check(facts, payload=payload)).differences) == {
+        "refresh_flag",
+        "single_key_limit",
+    }
 
 
 @pytest.mark.asyncio

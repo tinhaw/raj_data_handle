@@ -111,6 +111,7 @@ public class RedemptionCodeExcelExporter {
                          LocalDate from, LocalDate to, String sheetName, RedemptionCodeType redemptionType,
                          Integer validFromDayOffset) {
         requireRewardChecks(issues);
+        if (redemptionType == RedemptionCodeType.MINI_GAME) throw gameIncomplete();
         if (redemptionType == RedemptionCodeType.AGENT) {
             return exportMultiMarket(List.of(new MarketSheet(sheetName, campaign, redemptionType, issues, from, to,
                     validFromDayOffset)));
@@ -125,7 +126,9 @@ public class RedemptionCodeExcelExporter {
             CellStyle code = codeStyle(workbook);
             CellStyle failed = failedStyle(workbook);
             MarketSheet marketSheet = new MarketSheet(sheetName, campaign, redemptionType, issues, from, to, validFromDayOffset);
-            if (isAgent(marketSheet)) {
+            if (marketSheet.redemptionType() == RedemptionCodeType.TG_DELIVERY) {
+                writeTgMarketSheet(sheet, marketSheet, 0, tierHeader, code, failed);
+            } else if (isAgent(marketSheet)) {
                 writeAgentMarketBlock(sheet, marketSheet, 0, agentTitleStyle(workbook), agentHeaderStyle(workbook),
                         agentDataStyle(workbook), agentFailedStyle(workbook));
                 sheet.createFreezePane(0, 2);
@@ -142,11 +145,68 @@ public class RedemptionCodeExcelExporter {
         }
     }
 
+    private static com.rajads.erp.shared.ApiException gameIncomplete() {
+        return com.rajads.erp.shared.ApiException.conflict("MINI_GAME_INCOMPLETE", "小游戏需要四个盘口全部入库，且每日码串完全一致");
+    }
+
+    private void writeGameWorkbook(Workbook workbook, List<MarketSheet> markets) {
+        if (markets.size() != 4) throw gameIncomplete();
+        var first = markets.getFirst();
+        Map<LocalDate, Set<String>> shared = null;
+        for (var market : markets) {
+            if (market.redemptionType() != RedemptionCodeType.MINI_GAME || !first.from().equals(market.from())
+                    || !first.to().equals(market.to())) throw gameIncomplete();
+            Map<LocalDate, Set<String>> daily = new java.util.TreeMap<>();
+            for (var issue : market.issues().stream().sorted(java.util.Comparator.comparing(RedemptionDtos.CodeIssueResponse::id)).toList()) {
+                if (!"CODE_IMPORTED".equals(issue.workflowStatus()) || issue.redemptionCodes().size() != 1
+                        || issue.claimDate().isBefore(first.from()) || issue.claimDate().isAfter(first.to())) throw gameIncomplete();
+                String code = issue.redemptionCodes().getFirst();
+                MiniGameCodes.validateCode(issue.claimDate(), code);
+                if (!daily.computeIfAbsent(issue.claimDate(), d -> new java.util.LinkedHashSet<>()).add(code))
+                    throw gameIncomplete();
+            }
+            if (daily.size() != java.time.temporal.ChronoUnit.DAYS.between(first.from(), first.to()) + 1
+                    || daily.values().stream().map(Set::size).distinct().count() != 1
+                    || shared != null && !shared.equals(daily)) throw gameIncomplete();
+            shared = daily;
+        }
+        Sheet sheet = workbook.createSheet("小游戏");
+        var header = tierHeaderStyle(workbook);
+        var data = codeStyle(workbook);
+        var title = sheet.createRow(0);
+        title.createCell(0).setCellValue("序号");
+        title.getCell(0).setCellStyle(header);
+        int column = 0;
+        for (var day : shared.entrySet()) {
+            column++;
+            title.createCell(column).setCellValue(day.getKey().toString());
+            title.getCell(column).setCellStyle(header);
+            sheet.setColumnWidth(column, 22 * 256);
+            int number = 0;
+            for (var code : day.getValue()) {
+                number++;
+                Row row = sheet.getRow(number);
+                if (row == null) {
+                    row = sheet.createRow(number);
+                    row.createCell(0).setCellValue(number);
+                }
+                row.createCell(column).setCellValue(code);
+                row.getCell(column).setCellStyle(data);
+            }
+        }
+        sheet.createFreezePane(1, 1);
+    }
+
     /** Produces one workbook for a multi-market creation, including an All sheet plus each market sheet. */
     public byte[] exportMultiMarket(List<MarketSheet> marketSheets) {
         if (marketSheets == null || marketSheets.isEmpty()) throw new IllegalArgumentException("At least one market sheet is required");
         marketSheets.forEach(sheet -> requireRewardChecks(sheet.issues()));
         try (Workbook workbook = new XSSFWorkbook(); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            if (marketSheets.stream().anyMatch(m -> m.redemptionType() == RedemptionCodeType.MINI_GAME)) {
+                writeGameWorkbook(workbook, marketSheets);
+                workbook.write(output);
+                return output.toByteArray();
+            }
             if (marketSheets.stream().allMatch(this::isAgent)) {
                 writeAgentMultiMarketWorkbook(workbook, marketSheets);
                 workbook.write(output);
@@ -174,7 +234,14 @@ public class RedemptionCodeExcelExporter {
 
             for (MarketSheet marketSheet : marketSheets) {
                 Sheet sheet = workbook.createSheet(uniqueSheetName(marketSheet.sheetName(), usedSheetNames));
-                if (isDailyRecharge(marketSheet)) {
+                if (marketSheet.redemptionType() == RedemptionCodeType.TG_DELIVERY) {
+                    if (dailyBlockStartRow >= 0) {
+                        allRowIndex = dailyBlockBottomRow + 3;
+                        dailyBlockStartRow = -1;
+                    }
+                    writeTgMarketSheet(sheet, marketSheet, 0, tierHeader, code, failed);
+                    allRowIndex = writeTgMarketSheet(all, marketSheet, allRowIndex, tierHeader, code, failed) + 3;
+                } else if (isDailyRecharge(marketSheet)) {
                     writeDailyRechargeSheet(sheet, marketSheet, 0, dailyTitle, dailyHeader, dailyDate, dailyCode, dailyFailed);
                     // The compact daily report is naturally column-oriented: keep every
                     // consecutive market in one horizontal block on All.
@@ -200,6 +267,35 @@ public class RedemptionCodeExcelExporter {
         } catch (IOException exception) {
             throw new IllegalStateException("Unable to create multi-market redemption code Excel", exception);
         }
+    }
+
+    private int writeTgMarketSheet(Sheet sheet, MarketSheet market, int startRow,
+                                   CellStyle header, CellStyle code, CellStyle failed) {
+        Row heading = row(sheet, startRow);
+        String[] labels = {"开始兑换日期", "兑换码", "远端配置名称", "盘口"};
+        for (int column = 0; column < labels.length; column++) {
+            Cell cell = heading.createCell(column);
+            cell.setCellValue(labels[column]);
+            cell.setCellStyle(header);
+            sheet.setColumnWidth(column, (column == 0 ? 20 : 30) * 256);
+        }
+        int rowIndex = startRow + 1;
+        Map<Long, List<String>> imported = importedCodeMap(market.issues());
+        for (var issue : market.issues()) {
+            if (issue.claimDate().isBefore(market.from()) || issue.claimDate().isAfter(market.to())) continue;
+            int count = Math.max(1, imported.get(issue.id()).size());
+            for (int index = 0; index < count; index++) {
+                Row data = row(sheet, rowIndex++);
+                data.createCell(0).setCellValue(issue.claimDate().toString());
+                Cell codeCell = data.createCell(1);
+                codeCell.setCellValue(safeText(codeValue(issue, imported, index)));
+                codeCell.setCellStyle(issueStyle(issue, code, failed));
+                data.createCell(2).setCellValue(safeText(issue.remoteConfigurationName()));
+                data.createCell(3).setCellValue(safeText(market.sheetName()));
+            }
+        }
+        if (startRow == 0) sheet.createFreezePane(0, 1);
+        return rowIndex;
     }
 
     /** Writes one market's exact worksheet layout at the requested row; used to compose the All worksheet. */

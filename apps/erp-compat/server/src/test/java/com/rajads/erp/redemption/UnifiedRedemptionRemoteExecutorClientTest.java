@@ -288,6 +288,39 @@ class UnifiedRedemptionRemoteExecutorClientTest {
     }
 
     @Test
+    void verifiesFiveThousandReferencesInBoundedRequests() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/compatibility-redemption/verify", exchange -> {
+            var refs = mapper.readTree(exchange.getRequestBody()).path("configurations");
+            calls.incrementAndGet();
+            var response = mapper.createObjectNode().put("remotePublishTaskId", "222")
+                    .put("publicationState", "COMPLETED").put("remoteStatus", 4)
+                    .put("checkedAt", "2026-12-15T00:00:00Z");
+            var rows = response.putArray("configurations");
+            for (var ref : refs) rows.addObject().put("configurationId", ref.path("configuration_id").asText())
+                    .put("state", "MATCHED");
+            byte[] body = mapper.writeValueAsBytes(response);
+            exchange.sendResponseHeaders(refs.size() == 1000 ? 200 : 400, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie("raj_session", "test-session"));
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(request));
+        var client = new UnifiedRedemptionRemoteExecutorClient(mapper,
+                URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/compatibility-redemption"), "raj_session");
+        var refs = java.util.stream.IntStream.rangeClosed(1, 5000).mapToObj(n ->
+                new UnifiedRedemptionRemoteExecutorClient.ConfigurationReference("" + n, "group-" + n, 1)).toList();
+        var result = client.verifyPublication(23L, 54L, "222", "test", refs);
+        assertThat(calls.get()).isEqualTo(5);
+        assertThat(result.configurations()).hasSize(5000);
+        assertThat(result.configurations().getLast().configurationId()).isEqualTo("5000");
+    }
+
+    @Test
     void verificationForwardsTaskAndConfigurationIdentity() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);

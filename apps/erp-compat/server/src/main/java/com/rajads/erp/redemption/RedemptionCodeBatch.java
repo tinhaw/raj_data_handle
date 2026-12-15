@@ -28,6 +28,14 @@ public class RedemptionCodeBatch {
     @Column(name = "special_code_naming", nullable = false, updatable = false, length = 20)
     private RedemptionCodeNaming specialCodeNaming = RedemptionCodeNaming.ORIGINAL;
 
+    String specialCode(RedemptionCodeIssue issue) {
+        if (redemptionType == RedemptionCodeType.MINI_GAME) {
+            MiniGameCodes.validateCode(issue.getClaimDate(), issue.getGameCode());
+            return issue.getGameCode();
+        }
+        return specialCode(issue.getClaimDate(), issue.getMinDepositAmount());
+    }
+
     String specialCode(LocalDate date, java.math.BigDecimal deposit) {
         return redemptionType.specialCode(date, deposit, specialCodeNaming);
     }

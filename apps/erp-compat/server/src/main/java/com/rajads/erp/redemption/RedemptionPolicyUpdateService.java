@@ -72,7 +72,7 @@ public class RedemptionPolicyUpdateService {
         var result=read(context);
         boolean rewardsMatch=RedemptionRewardCheck.matches(result, context.configurationId(),
                 context.snapshot().bonusMin(), context.snapshot().bonusMax());
-        if (!rewardsMatch) requireRewardsOnly(result);
+        if (!rewardsMatch || context.snapshot().options().refreshDaily()) requireRewardsOnly(result);
         var active=tx().execute(s->{var r=issue(context.snapshot().ownerId()).getPolicyUpdate();
             if(r==null) return (View)null;
             if("UPDATING".equals(r.getStatus()) && r.getUpdatedAt().isBefore(Instant.now().minusSeconds(120))) {

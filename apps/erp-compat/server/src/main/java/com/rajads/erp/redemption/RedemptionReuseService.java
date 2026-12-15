@@ -187,7 +187,7 @@ public class RedemptionReuseService {
         if (!owner.getCodes().isEmpty() && (owner.getCodes().size() != 1
                 || !owner.getCodes().getFirst().equalsIgnoreCase(code)))
             throw ApiException.conflict("REUSE_INVENTORY_MISMATCH", "原任务保存的码与待复用码不一致，请先核对库存。");
-        if (issues.countByBatchIdAndClaimDateAndMinDepositAmount(batch.getId(), issue.getClaimDate(), issue.getMinDepositAmount()) > 1
+        if ((batch.getRedemptionType() != RedemptionCodeType.MINI_GAME && issues.countByBatchIdAndClaimDateAndMinDepositAmount(batch.getId(), issue.getClaimDate(), issue.getMinDepositAmount()) > 1)
                 || issues.countOwnerReferencesInTask(batch.getTaskId(), owner.getId()) > 0)
             throw ApiException.conflict("DUPLICATE_SPECIAL_CODE", "同一个任务不能重复包含同一份兑换配置，请使用已有任务行。");
         List<Long> labels;
@@ -260,7 +260,7 @@ public class RedemptionReuseService {
     private String code(RedemptionCodeBatch batch, RedemptionCodeIssue issue) {
         return batch.getRedemptionType() != null && batch.getRedemptionType().usesSpecialCode()
                 && Objects.equals(batch.getRemoteKeyNumber(), 1)
-                ? batch.specialCode(issue.getClaimDate(), issue.getMinDepositAmount()) : null;
+                ? batch.specialCode(issue) : null;
     }
     private RedemptionCodeIssue issue(Long id) { return issues.findById(id).orElseThrow(() -> ApiException.notFound("兑换码任务")); }
     private RedemptionCodeBatch batch(Long id) {

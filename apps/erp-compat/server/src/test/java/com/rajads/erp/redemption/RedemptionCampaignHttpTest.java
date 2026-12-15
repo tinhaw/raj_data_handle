@@ -162,6 +162,172 @@ class RedemptionCampaignHttpTest {
                 .andExpect(jsonPath("$.data.issues[1].redemptionCode").value("GROUP-CREATE-OVERVIEW-CODE"));
     }
 
+    private long gameMarket(MockHttpSession session, int index) throws Exception {
+        long marketId = data(mockMvc.perform(post("/api/v1/redemption-remote-markets").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"code":"GAME_MARKET_%d","name":"小游戏测试盘口%d","baseUrl":"https://game-market-%d.example.com","enabled":true}
+                                """.formatted(index,index,index)))
+                .andExpect(status().isOk()).andReturn()).path("id").asLong();
+        mockMvc.perform(post("/api/v1/redemption-remote-connections").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"username":"game-admin-%d","marketId":%s,"password":"test-password","totpSecret":"JBSWY3DPEHPK3PXP","enabled":true}
+                                """.formatted(index,marketId)))
+                .andExpect(status().isOk());
+        return marketId;
+    }
+
+    @Test
+    void gameDrawCreatesOneFourMarketTaskAndOnlyExportsMatchingImportedCodes() throws Exception {
+        var session = login();
+        String base = "/api/v1/redemption-campaigns";
+        var ids = new java.util.ArrayList<Long>();
+        for (int i = 1; i <= 4; i++) ids.add(gameMarket(session, i));
+        String draft = """
+                {"from":"2026-12-15","to":"2026-12-16","dailyCount":2,"marketIds":%s}
+                """.formatted(ids);
+        var preview = data(mockMvc.perform(post(base + "/groups/mini-game/preview").session(session)
+                .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON).content(draft))
+                .andExpect(status().isOk()).andReturn());
+        assertThat(preview.at("/check/checkedCodes").asInt()).isEqualTo(16);
+        var request = objectMapper.createObjectNode().put("dailyCount", 2);
+        request.set("codes", preview.path("codes"));
+        var groups = request.putArray("groups");
+        for (var id : ids) {
+            groups.add(objectMapper.readTree("""
+                {"code":"game_%d","name":"小游戏","claimDateFrom":"2026-12-15","claimDateTo":"2026-12-16","lookbackDays":7,
+                 "tiers":[{"displayName":"全部用户","minDepositAmount":0,"bonusAmount":1,"bonusMaxAmount":3,"sortOrder":1}],
+                 "remoteMarketId":%d,"redemptionType":"MINI_GAME","tierUserTypes":["ALL_USERS"],"tierLabelIds":[[]],
+                 "exportGroupKey":"GAME_TEST","remoteOptions":{"publishEnvironment":"test","flowTimes":5,"creationIntervalSeconds":5,
+                 "keyNumber":1,"singleUserLimit":1,"singleKeyLimit":1,"requireBindBankCard":false,"requireBindPhone":true,
+                 "checkUuid":true,"uuidRewardLimit":1,"checkLoginIp":true,"loginIpRewardLimit":1,
+                 "checkRegisterIp":true,"registerIpRewardLimit":1}}
+                """.formatted(id,id)));
+        }
+        var invalid = request.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode)invalid.at("/groups/3")).put("validToDayOffset",1);
+        mockMvc.perform(post(base + "/groups/mini-game").session(session)
+                .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON).content(invalid.toString()))
+                .andExpect(status().isBadRequest());
+        var batches = data(mockMvc.perform(post(base + "/groups/mini-game").session(session)
+                .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON).content(request.toString()))
+                .andExpect(status().isOk()).andReturn());
+        assertThat(batches.size()).isEqualTo(4);
+        var stale = request.deepCopy();
+        for (var group : stale.get("groups")) {
+            ((com.fasterxml.jackson.databind.node.ObjectNode)group).put("exportGroupKey","STALE_GAME_TEST")
+                    .put("code","game_again_" + group.path("remoteMarketId").asText());
+        }
+        mockMvc.perform(post(base + "/groups/mini-game").session(session)
+                .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON).content(stale.toString()))
+                .andExpect(status().isConflict());
+        var expected = new java.util.HashSet<String>();
+        for (var day : preview.get("codes")) for (var code : day) expected.add(code.asText());
+        assertThat(expected).hasSize(4);
+        String export = base + "/batches/export-groups/GAME_TEST/export";
+        mockMvc.perform(get(export).session(session)).andExpect(status().isConflict());
+        for (var batch : batches) {
+            var rows = issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.asLong());
+            assertThat(rows).hasSize(4);
+            assertThat(rows).extracting(RedemptionCodeIssue::getGameCode).containsExactlyInAnyOrderElementsOf(expected);
+        }
+        var first = issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batches.get(0).asLong()).getFirst();
+        when(remoteGiftCodeBackendClient.create(any(), any()))
+                .thenReturn(new RemoteGiftCodeBackendClient.CreatedConfiguration("39999", null));
+        when(remoteGiftCodeBackendClient.findGroupKey(any(), any(), any())).thenReturn("game-test");
+        mockMvc.perform(post(base + "/code-tasks/" + first.getId() + "/remote-create-step").session(session)
+                .with(SecurityMockMvcRequestPostProcessors.csrf())).andExpect(status().isOk());
+        verify(remoteGiftCodeBackendClient).create(any(), argThat(input -> input.giftCode().equals(first.getGameCode())
+                && input.description().equals("小游戏1215") && input.validFrom().equals(input.validTo())
+                && input.options().refreshDaily() && input.options().singleKeyLimit() == 1 && input.allUsers()));
+        transactionTemplate.executeWithoutResult(tx -> {
+            for (var batch : batches) {
+                for (var row : issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.asLong())) {
+                    row.setRemoteConfigurationId(String.valueOf(row.getId()+40000));
+                    row.setInventoryConfigurationId(row.getRemoteConfigurationId());
+                    row.setWorkflowStatus("CODE_IMPORTED");
+                    row.setState("GENERATED");
+                    row.setCodes(List.of(row.getGameCode()));
+                }
+            }
+        });
+        byte[] file = mockMvc.perform(get(export).session(session)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        try (var book = new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(file))) {
+            assertThat(book.getNumberOfSheets()).isEqualTo(1);
+            var sheet = book.getSheet("小游戏");
+            assertThat(sheet.getLastRowNum()).isEqualTo(2);
+            var exported = new java.util.HashSet<String>();
+            for (int col = 1; col <= 2; col++) for (int row = 1; row <= 2; row++)
+                exported.add(sheet.getRow(row).getCell(col).getStringCellValue());
+            assertThat(exported).isEqualTo(expected);
+        }
+        transactionTemplate.executeWithoutResult(tx -> issueRepository.findById(first.getId()).orElseThrow()
+                .setCodes(List.of("1215raj0000")));
+        mockMvc.perform(get(export).session(session)).andExpect(status().isConflict());
+    }
+
+    @Test
+    void tgTemplateAllocatesStableNamesAndLimitsNewGroupSize() throws Exception {
+        MockHttpSession session = login();
+        long marketId = data(mockMvc.perform(post("/api/v1/redemption-remote-markets").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"code":"TG_TEMPLATE_MARKET","name":"TG测试盘口","baseUrl":"https://tg-template.example.com","enabled":true}
+                                """))
+                .andExpect(status().isOk()).andReturn()).path("id").asLong();
+        mockMvc.perform(post("/api/v1/redemption-remote-connections").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"username":"tg-template-admin","marketId":%s,"password":"test-password","totpSecret":"JBSWY3DPEHPK3PXP","enabled":true}
+                                """.formatted(marketId)))
+                .andExpect(status().isOk());
+        String payload = """
+                {"code":"%s","name":"TG投放专用","claimDateFrom":"2026-12-11","claimDateTo":"2026-12-11","lookbackDays":7,
+                 "tiers":[{"displayName":"全部用户","minDepositAmount":0,"bonusAmount":17,"bonusMaxAmount":27,"sortOrder":1}],
+                 "remoteMarketId":%s,"redemptionType":"TG_DELIVERY","tierUserTypes":["ALL_USERS"],"tierLabelIds":[[]],
+                 "remoteOptions":{"publishEnvironment":"test","flowTimes":5,"creationIntervalSeconds":5,"keyNumber":%s,
+                 "singleUserLimit":1,"singleKeyLimit":1,"requireBindBankCard":false,"requireBindPhone":true,
+                 "checkUuid":true,"uuidRewardLimit":1,"checkLoginIp":true,"loginIpRewardLimit":1,
+                 "checkRegisterIp":true,"registerIpRewardLimit":1}}
+                """;
+        mockMvc.perform(post("/api/v1/redemption-campaigns/groups").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content(payload.formatted("tg_bad", marketId, 101)))
+                .andExpect(status().isBadRequest());
+
+        var first = mockMvc.perform(post("/api/v1/redemption-campaigns/groups").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content(payload.formatted("tg_first", marketId, 100)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.batch.redemptionType").value("TG_DELIVERY"))
+                .andExpect(jsonPath("$.data.batch.remoteOptions.keyNumber").value(100))
+                .andExpect(jsonPath("$.data.issues[0].remoteConfigurationName").value("TG投放专用121101"))
+                .andReturn();
+        mockMvc.perform(post("/api/v1/redemption-campaigns/groups").session(session)
+                        .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content(payload.formatted("tg_second", marketId, 1)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.issues[0].remoteConfigurationName").value("TG投放专用121102"));
+
+        long issueId = data(first).at("/issues/0/id").asLong();
+        when(remoteGiftCodeBackendClient.create(any(), any()))
+                .thenReturn(new RemoteGiftCodeBackendClient.CreatedConfiguration("tg-config-1", null));
+        when(remoteGiftCodeBackendClient.findGroupKey(any(), any(), any())).thenReturn("tg-group-1");
+        mockMvc.perform(post("/api/v1/redemption-campaigns/code-tasks/" + issueId + "/remote-create")
+                        .session(session).with(SecurityMockMvcRequestPostProcessors.csrf()))
+                .andExpect(status().isOk());
+        var captured = ArgumentCaptor.forClass(RemoteGiftCodeBackendClient.CreateConfigurationRequest.class);
+        verify(remoteGiftCodeBackendClient).create(any(), captured.capture());
+        assertThat(captured.getValue().description()).isEqualTo("TG投放专用121101");
+        assertThat(captured.getValue().giftCode()).isNull();
+        assertThat(captured.getValue().options().keyNumber()).isEqualTo(100);
+        assertThat(captured.getValue().bonusMin()).isEqualByComparingTo("17");
+        assertThat(captured.getValue().bonusMax()).isEqualByComparingTo("27");
+        assertThat(captured.getValue().options().singleKeyLimit()).isEqualTo(1);
+    }
+
     @Test
     void previousDayCodeGroupUsesDailyTagsAndAllUsersForItsZeroTier() throws Exception {
         MockHttpSession session = login();

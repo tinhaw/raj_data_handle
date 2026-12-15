@@ -48,6 +48,18 @@ public class RedemptionController {
         return service.createCodeGroup(request);
     }
 
+    @PostMapping("/groups/mini-game/preview")
+    @PreAuthorize("hasAuthority('REDEMPTION_VIEW') and hasAuthority('REDEMPTION_GENERATE')")
+    public MiniGameCodes.Preview previewGame(@Valid @RequestBody MiniGameCodes.Draft draft) {
+        return duplicateChecks.previewGame(draft);
+    }
+
+    @PostMapping("/groups/mini-game")
+    @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
+    public List<Long> createGame(@Valid @RequestBody MiniGameCodes.Create request) {
+        return service.createGame(request);
+    }
+
     @PostMapping("/groups/duplicate-check")
     @PreAuthorize("hasAuthority('REDEMPTION_VIEW') and hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionDuplicateCheckService.Result checkDuplicates(
@@ -113,6 +125,13 @@ public class RedemptionController {
     public RedemptionDtos.BatchDetailResponse recordRemoteConfiguration(@PathVariable Long issueId,
                                                                          @Valid @RequestBody RedemptionDtos.RemoteConfigurationRequest request) {
         return service.recordRemoteConfiguration(issueId, request);
+    }
+
+    // Bulk creation needs only the saved batch id, not thousands of sibling rows after every request.
+    @PostMapping("/code-tasks/{issueId}/remote-create-step")
+    @PreAuthorize("hasAuthority('REDEMPTION_GENERATE')")
+    public Long createStep(@PathVariable Long issueId) {
+        return remoteOperations.createConfiguration(issueId, false);
     }
 
     @PostMapping("/code-tasks/{issueId}/remote-create")
@@ -206,6 +225,12 @@ public class RedemptionController {
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionTaskDeletionService.View taskDeletionReconcile(@PathVariable Long taskId,@PathVariable Long jobId) { return taskDeletions.reconcile(taskId,jobId); }
 
+    @PostMapping("/code-tasks/{issueId}/remote-download-step")
+    @PreAuthorize("hasAuthority('REDEMPTION_GENERATE')")
+    public Long downloadStep(@PathVariable Long issueId, @RequestParam(defaultValue = "false") boolean withoutPublication) {
+        return remoteOperations.downloadCode(issueId, withoutPublication);
+    }
+
     @PostMapping("/code-tasks/{issueId}/remote-download")
     @PreAuthorize("hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionDtos.BatchDetailResponse downloadRemoteCode(@PathVariable Long issueId, @RequestParam(defaultValue = "false") boolean withoutPublication) {
@@ -271,6 +296,10 @@ public class RedemptionController {
     @PreAuthorize("hasAuthority('REDEMPTION_EXPORT')")
     public void exportBatch(@PathVariable Long batchId, HttpServletResponse response) throws IOException {
         RedemptionDtos.BatchDetailResponse detail = service.batch(batchId);
+        if (detail.batch().redemptionType() == RedemptionCodeType.MINI_GAME) {
+            exportMultiMarketGroup(detail.batch().exportGroupKey(), response);
+            return;
+        }
         RedemptionDtos.CampaignResponse campaign = service.campaign(detail.batch().campaignId());
         byte[] workbook = excelExporter.export(campaign, detail.issues(), detail.batch().claimDateFrom(), detail.batch().claimDateTo(),
                 detail.batch().remoteMarketName(), detail.batch().redemptionType(), detail.batch().validFromDayOffset());
@@ -289,6 +318,8 @@ public class RedemptionController {
     @PreAuthorize("hasAuthority('REDEMPTION_EXPORT')")
     public void exportAvailable(@PathVariable Long batchId, HttpServletResponse response) throws IOException {
         RedemptionDtos.BatchDetailResponse detail = service.batch(batchId);
+        if (detail.batch().redemptionType() == RedemptionCodeType.MINI_GAME)
+            throw com.rajads.erp.shared.ApiException.conflict("MINI_GAME_INCOMPLETE", "小游戏仅支持四盘口共同导出");
         if (detail.issues().stream().noneMatch(issue -> "CODE_IMPORTED".equals(issue.workflowStatus()) && !issue.redemptionCodes().isEmpty())) {
             throw com.rajads.erp.shared.ApiException.conflict("NO_IMPORTED_CODES", "当前任务没有已入库的兑换码");
         }
@@ -329,6 +360,10 @@ public class RedemptionController {
     @PreAuthorize("hasAuthority('REDEMPTION_EXPORT')")
     public void export(@RequestParam Long campaignId, @RequestParam LocalDate claimDateFrom,
                        @RequestParam LocalDate claimDateTo, HttpServletResponse response) throws IOException {
+        for (var batch : service.batches(campaignId)) {
+            if (batch.redemptionType() == RedemptionCodeType.MINI_GAME)
+                throw com.rajads.erp.shared.ApiException.conflict("MINI_GAME_GROUP", "请从小游戏任务导出四盘口共用表格");
+        }
         RedemptionDtos.CampaignResponse campaign = service.campaign(campaignId);
         List<RedemptionDtos.CodeIssueResponse> issues = service.issues(campaignId, claimDateFrom, claimDateTo);
         byte[] workbook = excelExporter.export(campaign, issues, claimDateFrom, claimDateTo);
