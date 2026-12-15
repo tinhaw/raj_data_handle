@@ -15,6 +15,21 @@ class RedemptionCodeExcelExporterTest {
     private final RedemptionCodeExcelExporter exporter = new RedemptionCodeExcelExporter();
 
     @Test
+    void legacyMiniGameWorkbookKeepsTheOriginalCode() throws Exception {
+        var day = LocalDate.of(2026, 12, 15);
+        var markets = java.util.stream.LongStream.rangeClosed(1, 4).mapToObj(id -> {
+            var issue = new RedemptionDtos.CodeIssueResponse(id, id, id, "全部用户", BigDecimal.ZERO,
+                    BigDecimal.ONE, day, day, day, "1215raj3000", "GENERATED", null, null,
+                    null, 0L, BigDecimal.ONE, id, "CODE_IMPORTED", Long.toString(id), null, List.of());
+            return new RedemptionCodeExcelExporter.MarketSheet("market" + id, null,
+                    RedemptionCodeType.MINI_GAME, List.of(issue), day, day);
+        }).toList();
+        try (var book = new XSSFWorkbook(new ByteArrayInputStream(exporter.exportMultiMarket(markets)))) {
+            assertThat(book.getSheet("小游戏").getRow(1).getCell(1).getStringCellValue()).isEqualTo("1215raj3000");
+        }
+    }
+
+    @Test
     void partialExportContainsOnlyImportedCodesAndNamesMissingConfigurations() throws Exception {
         var day = LocalDate.of(2026, 9, 22);
         var imported = new RedemptionDtos.CodeIssueResponse(1L, 1L, 1L, "代理全部", BigDecimal.ZERO,

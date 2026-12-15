@@ -24,6 +24,7 @@ function setup(markets = ['RAJRACE']) {
   const ref = value => ({ value })
   const messages = []
   const c = vm.createContext({
+    ref,
     computed: fn => ({ get value() { return fn() } }),
     form: ref({ remoteMarketId: 1, remoteMarketIds: markets.map((_, i) => i + 1), tiers: [],
       redemptionType: 'PREVIOUS_DAY_DEPOSIT', dateRange: ['2026-10-03', '2026-10-03'], remoteOptions: { keyNumber: 1 } }),

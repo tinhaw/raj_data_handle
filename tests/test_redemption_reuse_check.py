@@ -115,9 +115,10 @@ async def check(data, grant=None, payload=None):
 
 
 @pytest.mark.asyncio
-async def test_mini_game_readback_requires_daily_refresh_and_single_claim():
+@pytest.mark.parametrize("gift_code", ["1112raj1040", "1112rajg1040"])
+async def test_mini_game_readback_requires_daily_refresh_and_single_claim(gift_code):
     payload = expectation()
-    payload.gift_code = "1112raj1040"
+    payload.gift_code = gift_code
     payload.options.refresh_daily = True
     payload.options.single_key_limit = 1
     facts = {

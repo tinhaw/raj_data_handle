@@ -6,6 +6,7 @@ import lombok.Setter;
 import java.time.Instant;
 
 /** Frozen task-wide authorization and progress. No session or remote credentials are stored. */
+@org.hibernate.annotations.DynamicUpdate
 @Entity @Table(name="erp_compat_redemption_task_deletions") @Getter @Setter
 public class RedemptionTaskDeletion {
  @Id @GeneratedValue(strategy=GenerationType.IDENTITY) private Long id;

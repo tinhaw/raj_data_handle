@@ -18,7 +18,7 @@ function fixture(overrides = {}) {
     labels: [41], bonusMin: 2, bonusMax: 11, options: { keyNumber: 3, singleKeyLimit: 19, singleUserLimit: 2 } }
   const missing = { id: 70, status: 'MISSING', rowVersion: 4, requestedIssueId: 1, ownerIssueId: 10,
     oldConfigurationId: 'old', reason: 'confirmed missing', relatedBatchCount: 4, parameters }
-  const context = vm.createContext({ Error, Set, JSON, ref: value => ({ value }), canGenerate: { value: true },
+  const context = vm.createContext({ Error, Set, JSON, ref: value => ({ value }), canGenerate: { value: true }, detailMode: { value: false },
     selectedGroup: { value: group }, selectedTaskMembers: { value: [group] },
     replaceCodeGroup: () => {}, loadCodeGroups: async () => {},
     generateCodes: async () => { calls.push('continue'); return true },

@@ -895,9 +895,16 @@ export const api = {
     exportCodes: (campaignId: string | number, claimDateFrom: string, claimDateTo: string) => requestDownload(() => apiClient.get<Blob>('/redemption-campaigns/codes/export', { params: { campaignId, claimDateFrom, claimDateTo }, responseType: 'blob' }), 'redemption-codes.xlsx'),
     batches: async (campaignId: string | number) => (await request<unknown>(() => apiClient.get('/redemption-campaigns/batches', { params: { campaignId } })) as unknown[]).map(normalizeRedemptionBatch),
     batchOverviews: async () => (await request<unknown>(() => apiClient.get('/redemption-campaigns/batches/summaries', { timeout: 30_000 })) as unknown[]).map(normalizeRedemptionBatchDetail),
-    taskDetail: async (taskId: string | number) => {
-      const data = await request<{ campaigns: unknown[]; batches: unknown[] }>(() => apiClient.get(`/redemption-campaigns/tasks/${taskId}`))
+    taskSummary: async (taskId: string | number) => {
+      const data = await request<{ campaigns: unknown[]; batches: unknown[] }>(() => apiClient.get(`/redemption-campaigns/tasks/${taskId}/summary`))
       return { campaigns: data.campaigns.map(normalizeRedemptionCampaign), batches: data.batches.map(normalizeRedemptionBatchDetail) }
+    },
+    taskIssues: async (taskId: string | number, batchId: string | number, params: {
+      page: number; pageSize: number; search?: string; status?: string; claimDate?: string
+    }, signal: AbortSignal) => {
+      const data = await request<{ issues: unknown[]; total: number }>(() =>
+        apiClient.get(`/redemption-campaigns/tasks/${taskId}/batches/${batchId}/issues`, { params, signal }))
+      return { issues: data.issues.map(normalizeRedemptionIssue), total: data.total }
     },
     batch: async (batchId: string | number) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.get(`/redemption-campaigns/batches/${batchId}`))),
     createManualBatch: async (campaignId: string | number, claimDateFrom: string, claimDateTo: string, remoteConnectionId?: string | number, tierLabelIds?: Record<string, Array<string | number>>, remoteOptions?: RedemptionRemoteCreationOptions) => normalizeRedemptionBatchDetail(await request<unknown>(() => apiClient.post('/redemption-campaigns/batches', { campaignId, claimDateFrom, claimDateTo, remoteConnectionId, tierLabelIds, remoteOptions }))),
@@ -905,13 +912,30 @@ export const api = {
     previewDeletionKeep: (issueId: string | number) => request<RedemptionDeletionView>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/deletion/keep-preview`, {}, { timeout: 90_000 })),
     confirmDeletionKeep: (issueId: string | number, plan: RedemptionDeletionView) => request<RedemptionDeletionView>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/deletion/keep-confirm`, { deletionId: plan.id, rowVersion: plan.rowVersion, confirmed: true, previousRequestEnded: true, configurationId: plan.configurationId, fingerprint: plan.remote.fingerprint, snapshotFingerprint: plan.remote.keepSnapshotFingerprint }, { timeout: 90_000 })),
     previewDeletion: (issueId: string | number, rowVersion?: number) => request<RedemptionDeletionView>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/deletion/preview`, { rowVersion }, { timeout: 90_000 })),
-    latestTaskDeletion: (taskId: string | number) => request<RedemptionTaskDeletionView | null>(() => apiClient.get(`/redemption-campaigns/tasks/${taskId}/deletion`)),
-    previewTaskDeletion: (taskId: string | number, issueIds?: Array<string | number>, resumeJobId?: string | number) => request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${taskId}/deletion/preview`, { issueIds, resumeJobId })),
-    previewSharedTaskDeletion: (plan: RedemptionTaskDeletionView, issueIds: Array<string | number>) => request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/shared-preview`, { rowVersion: plan.rowVersion, issueIds })),
-    taskDeletion: (taskId: string | number, jobId: string | number) => request<RedemptionTaskDeletionView>(() => apiClient.get(`/redemption-campaigns/tasks/${taskId}/deletion/${jobId}`)),
-    confirmTaskDeletion: (plan: RedemptionTaskDeletionView, taskNumber: string) => request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/confirm`, { rowVersion: plan.rowVersion, taskNumber, confirmed: true, sharedConfirmed: plan.sharedReview === true })),
-    nextTaskDeletion: (plan: RedemptionTaskDeletionView) => request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/next`, {}, { timeout: 180_000 })),
-    reconcileTaskDeletion: (plan: RedemptionTaskDeletionView) => request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/reconcile`, {}, { timeout: 180_000 })),
+    latestTaskDeletion: (taskId: string | number) => request<RedemptionTaskDeletionView | null>(() =>
+      apiClient.get(`/redemption-campaigns/tasks/${taskId}/deletion`, { params: { page: 1 } })),
+    previewTaskDeletion: (taskId: string | number, issueIds?: Array<string | number>, resumeJobId?: string | number) =>
+      request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${taskId}/deletion/preview`,
+        { issueIds, resumeJobId }, { params: { paged: true } })),
+    restartTaskDeletionPreview: (plan: RedemptionTaskDeletionView) => request<RedemptionTaskDeletionView>(() =>
+      apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/restart-preview`, {},
+        { params: { rowVersion: plan.rowVersion } })),
+    previewSharedTaskDeletion: (plan: RedemptionTaskDeletionView, issueIds: Array<string | number>) =>
+      request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/shared-preview`,
+        { rowVersion: plan.rowVersion, issueIds }, { params: { paged: true } })),
+    taskDeletion: (taskId: string | number, jobId: string | number, page = 1, sharedOnly = false) =>
+      request<RedemptionTaskDeletionView>(() => apiClient.get(`/redemption-campaigns/tasks/${taskId}/deletion/${jobId}`,
+        { params: { page, sharedOnly } })),
+    confirmTaskDeletion: (plan: RedemptionTaskDeletionView, taskNumber: string) =>
+      request<RedemptionTaskDeletionView>(() => apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/confirm`,
+        { rowVersion: plan.rowVersion, taskNumber, confirmed: true, sharedConfirmed: plan.sharedReview === true },
+        { params: { paged: true } })),
+    nextTaskDeletion: (plan: RedemptionTaskDeletionView) => request<RedemptionTaskDeletionView>(() =>
+      apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/step`,
+        { rowVersion: plan.rowVersion, phase: plan.status }, { timeout: 180_000 })),
+    reconcileTaskDeletion: (plan: RedemptionTaskDeletionView) => request<RedemptionTaskDeletionView>(() =>
+      apiClient.post(`/redemption-campaigns/tasks/${plan.taskId}/deletion/${plan.id}/reconcile`, {},
+        { params: { paged: true }, timeout: 180_000 })),
     confirmDeletion: (issueId: string | number, plan: RedemptionDeletionView) => request<RedemptionDeletionView>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/deletion/confirm`, { deletionId: plan.id, rowVersion: plan.rowVersion, configurationId: plan.configurationId, confirmed: true }, { timeout: 180_000 })),
     reconcileDeletion: (issueId: string | number) => request<RedemptionDeletionView>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/deletion/reconcile`, {}, { timeout: 180_000 })),
     checkRewardPolicy: (issueId: string | number, rowVersion?: number) => request<RedemptionRewardPolicyView>(() => apiClient.post(`/redemption-campaigns/code-tasks/${issueId}/reward-policy/check`, { rowVersion }, { timeout: 90_000 })),

@@ -14,7 +14,7 @@ function setup() {
   const ref = value => ({ value })
   const messages = []
   const c = vm.createContext({
-    Error,
+    Error, detailMode: ref(false),
     loading: ref(false), codeGroupLoadError: ref(''), campaigns: ref([]), codeGroups: ref([]),
     api: { redemption: { list: async () => [{ id: 1 }], batchOverviews: async () => [
       { batch: { id: 2, campaignId: 1, createdAt: '2026-11-01' }, issues: [] },

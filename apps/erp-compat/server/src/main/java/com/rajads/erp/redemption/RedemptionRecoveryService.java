@@ -344,6 +344,7 @@ public class RedemptionRecoveryService {
     }
 
     private void checkTaskStop(Long batchId, Long exceptId) {
+        batch(batchId).requireCreationAllowed();
         if (recoveries.countUnresolvedInTask(batch(batchId).getTaskId(), exceptId) > 0)
             throw ApiException.conflict("RECOVERY_TASK_STOPPED", "本任务仍有重建请求执行中或结果待核对，已停止后续创建");
         var receipts = issues.findCreationReceiptsByTaskId(batch(batchId).getTaskId());
@@ -354,6 +355,7 @@ public class RedemptionRecoveryService {
     private void markUnconfirmed(Long id) { var r = lockedRecovery(id); r.setStatus("UNCONFIRMED");
         r.setReason("创建结果待核对；远端可能已接收请求，禁止自动再次创建。"); recoveries.saveAndFlush(r); }
     private View requireView(Long issueId, RebuildRequest request) {
+        batch(issue(issueId).getBatchId()).requireCreationAllowed();
         var r = recovery(request.recoveryId());
         if (!Objects.equals(r.getRequestedIssueId(), issueId)) throw changed();
         if (!"COMPLETED".equals(r.getStatus()) && !Objects.equals(r.getRowVersion(), request.rowVersion())) throw changed();

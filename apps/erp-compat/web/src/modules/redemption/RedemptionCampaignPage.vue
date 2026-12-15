@@ -207,6 +207,7 @@ async function verifyRemotePublication(row: CodeGroupRow, silent = false): Promi
   return request
 }
 function codeAcquisitionStatus(row: CodeGroupRow) {
+  if (stopped(row)) return '已停止创建，保留已有配置'
   return acquisitionLabel(isSuccess(row), row.detail.issues.some(issue => Boolean(issue.remoteError || issue.recovery && !['PRESENT', 'COMPLETED'].includes(issue.recovery.status))), publicationCheck(row))
 }
 function taskAcquisitionStatus(task: CodeGroupTask) {
@@ -692,6 +693,7 @@ function failedIssues(row: CodeGroupRow) {
   return row.detail.issues.filter((issue) => !needsCreationReconciliation(issue) && (issue.workflowStatus === 'FAILED' || (issue.workflowStatus === 'PUBLISHED' && Boolean(issue.remoteError || issue.recovery && !['PRESENT', 'COMPLETED'].includes(issue.recovery.status)))))
 }
 function failedRemoteCreationIssues(row: CodeGroupRow) {
+  if (stopped(row)) return []
   return row.detail.issues.filter(isFailedRemoteCreation)
 }
 function isFailedRemoteCreation(issue: RedemptionCodeIssue) {
@@ -699,9 +701,9 @@ function isFailedRemoteCreation(issue: RedemptionCodeIssue) {
 }
 function selectedFailedRemoteCreations() {
   const group = selectedGroup.value
-  if (!group) return []
+  if (!group || stopped(group)) return []
   const selectedIds = new Set(selectedFailedIssueIds.value.map(String))
-  return failedRemoteCreationIssues(group).filter((issue) => selectedIds.has(String(issue.id)))
+  return detailRows.value.filter(issue => isFailedRemoteCreation(issue) && selectedIds.has(String(issue.id)))
 }
 function updateSelectedFailedIssues(selection: RedemptionCodeIssue[]) {
   selectedFailedIssueIds.value = selection.filter(isFailedRemoteCreation).map((issue) => issue.id)
@@ -721,7 +723,9 @@ function deletionHeld(issue: RedemptionCodeIssue) { return ['REMOTE_DELETE_PENDI
 function deletionLabel(issues: RedemptionCodeIssue[]) {
   return issues.some(issue => issue.workflowStatus === 'REMOTE_DELETE_PENDING') ? '删除结果待核对' : '远端配置已删除'
 }
+function stopped(row: CodeGroupRow) { return row.detail.batch.status === 'STOPPED' }
 function groupStatus(row: CodeGroupRow) {
+  if (stopped(row)) return { text: '已终止', type: 'info' as const }
   if (row.detail.issues.some(deletionHeld)) return { text: deletionLabel(row.detail.issues), type: 'danger' as const }
   if (creationRewardIssues(row).length) return { text: creationRewardLabel(creationRewardIssues(row)), type: 'warning' as const }
   if (countIssues(awaitingReviewIssues(row))) return { text: '待远端主管审核', type: 'warning' as const }
@@ -741,6 +745,7 @@ function groupStatus(row: CodeGroupRow) {
   return { text: '创建状态待核对', type: 'warning' as const }
 }
 function groupProgress(row: CodeGroupRow) {
+  if (stopped(row)) return `已创建 ${confirmedConfigurationCount(row)} / ${row.detail.batch.expectedCodeCount} 条配置，已停止创建`
   if (row.detail.issues.some(deletionHeld)) return `${deletionLabel(row.detail.issues)}；历史库存保留，任务不能继续发布或下载`
   const batch = row.detail.batch
   const review = countIssues(reconciliationIssues(row))
@@ -804,6 +809,7 @@ function taskSingleKeyLimit(task: CodeGroupTask) {
   return task.members.map((member) => `${remoteMarketLabel(member)}：${singleKeyLimitLabel(member)}`).join('；')
 }
 function taskStatus(task: CodeGroupTask) {
+  if (task.members.some(stopped)) return { text: '已终止', type: 'info' as const }
   const deleted = task.members.flatMap(member => member.detail.issues).filter(deletionHeld)
   if (deleted.length) return { text: deletionLabel(deleted), type: 'danger' as const }
   const pendingRewards = task.members.flatMap(creationRewardIssues)
@@ -859,6 +865,7 @@ function taskProgress(task: CodeGroupTask) {
   if (!isMultiMarketTask(task)) return groupProgress(taskPrimary(task))
   const expected = task.members.reduce((total, member) => total + member.detail.batch.expectedCodeCount, 0)
   const created = task.members.reduce((total, member) => total + confirmedConfigurationCount(member), 0)
+  if (task.members.some(stopped)) return `已创建 ${created} / ${expected} 条配置，已停止创建`
   const imported = task.members.reduce((total, member) => total + member.detail.batch.importedCodeCount, 0)
   const plannedCodes = task.members.reduce((total, member) => total + member.detail.batch.plannedCodeCount, 0)
   const review = task.members.reduce((total, member) => total + countIssues(reconciliationIssues(member)), 0)
@@ -910,6 +917,28 @@ function canDownloadScheduledCodes(row: CodeGroupRow) {
   }
   return row.detail.batch.status === 'PUBLISHED' && publicationCheck(row)?.publicationState === 'COMPLETED'
     && row.detail.issues.some(issue => issue.workflowStatus !== 'CODE_IMPORTED' && publicationCheck(row)?.configurations.some(config => (issue.overviewConfigurationIds || [issue.remoteConfigurationId]).includes(config.configurationId) && config.state === 'MATCHED'))
+}
+// The summary deliberately omits direct-download audit evidence. Load it only on demand.
+function needsExternalCheck(row: CodeGroupRow) {
+  const batch = row.detail.batch
+  return Boolean(row.detail.overview && canGenerate.value && batch.remoteConnectionId
+    && row.detail.issues.some(issue => issue.workflowStatus === 'CODE_IMPORTED')
+    && acceptsManualPublication(batch, publicationCheck(row), true))
+}
+const checkingExternal = ref(false)
+async function openDetailExternalPublication(row: CodeGroupRow) {
+  if (checkingExternal.value) return
+  checkingExternal.value = true
+  try {
+    const current = needsExternalCheck(row) ? await loadFullGroup(row) : row
+    if (current.detail.batch.id !== selectedGroup.value?.detail.batch.id) return
+    if (canLinkExternal(current)) openExternalPublication(current)
+    else ElMessage.warning('当前盘口的入库或发布记录不符合手动登记条件。')
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '读取入库记录失败，请刷新后重试')
+  } finally {
+    checkingExternal.value = false
+  }
 }
 const externalTarget = ref<CodeGroupRow>()
 const externalChoices = ref<CodeGroupRow[]>([])
@@ -987,6 +1016,7 @@ function tiersFor(row: CodeGroupRow) {
   return row.campaign.tiers.map((tier) => `${tier.displayName || `充值 ≥ ${formatAmount(tier.minDepositAmount)}`}：${formatAmount(tier.bonusAmount)}–${formatAmount(tier.bonusMaxAmount || tier.bonusAmount)}`).join('；')
 }
 function issueStatus(issue: RedemptionCodeIssue) {
+  if (issue.workflowStatus === 'STOPPED') return { text: '已终止', type: 'info' as const }
   if (deletionHeld(issue)) return { text: deletionLabel([issue]), type: 'danger' as const }
   if (needsCreationRewardCheck(issue)) return { text: creationRewardLabel([issue]), type: 'warning' as const }
   if (issue.recovery && !['PRESENT', 'COMPLETED'].includes(issue.recovery.status)) return { text: recoveryStatusLabel(issue.recovery.status), type: 'warning' as const }
@@ -1001,12 +1031,13 @@ function issueStatus(issue: RedemptionCodeIssue) {
     return { text, type: text === '已发布，待下载' ? 'primary' as const : 'warning' as const }
   }
   if (issue.workflowStatus === 'PUBLISHED') return { text: '已发布', type: 'primary' as const }
-  if (issue.workflowStatus === 'CREATED') return { text: '待发布', type: 'warning' as const }
+  if (issue.workflowStatus === 'CREATED') return { text: group && stopped(group) ? '已创建' : '待发布', type: 'warning' as const }
   if (issue.workflowStatus === 'PENDING_CREATION') return { text: '待创建', type: 'info' as const }
   return { text: '生成中', type: 'info' as const }
 }
 
 function canRetryRemoteCreation(issue: RedemptionCodeIssue) {
+  if (selectedGroup.value && stopped(selectedGroup.value)) return false
   return issue.overviewCount === undefined && (!issue.recovery || ['PRESENT', 'COMPLETED'].includes(issue.recovery.status)) && !needsCreationReconciliation(issue) && !issue.remoteConfigurationId && (issue.workflowStatus === 'FAILED' || issue.workflowStatus === 'CREATING_REMOTE')
 }
 
@@ -2001,32 +2032,93 @@ function verifyDetailPublication(group?: CodeGroupRow) {
     void verifyRemotePublication(group, true)
   }
 }
-async function loadTaskDetail() {
-  loading.value = true; codeGroupLoadError.value = ''
+const detailRows = ref<RedemptionCodeIssue[]>([])
+const detailTotal = ref(0)
+const detailPage = ref(1)
+const detailPageSize = ref(50)
+const detailLoading = ref(false)
+const detailError = ref('')
+let summaryRequest = 0
+let pageRequest: AbortController | undefined
+let detailTimer: number | undefined
+
+function resetIssuePage() {
+  window.clearTimeout(detailTimer)
+  pageRequest?.abort()
+  clearFailedIssueSelection()
+  detailRows.value = []
+  detailError.value = ''
+  detailLoading.value = false
+}
+
+async function loadIssuePage(page = detailPage.value, size = detailPageSize.value) {
+  resetIssuePage()
+  const group = selectedGroup.value
+  if (!detailMode.value || !group) return
+  detailPage.value = page
+  detailPageSize.value = size
+  const request = new AbortController()
+  pageRequest = request
+  detailLoading.value = true
   try {
-    const data = await api.redemption.taskDetail(String(route.params.taskId))
+    const data = await api.redemption.taskIssues(String(route.params.taskId), group.detail.batch.id, {
+      page, pageSize: size, search: detailSearch.value.trim() || undefined,
+      claimDate: detailDate.value || undefined, status: detailStatus.value || undefined,
+    }, request.signal)
+    if (request.signal.aborted) return
+    detailTotal.value = data.total
+    const last = Math.max(1, Math.ceil(data.total / size))
+    if (page > last) return void loadIssuePage(last, size)
+    detailRows.value = data.issues
+  } catch (error) {
+    if (!request.signal.aborted) detailError.value = error instanceof Error ? error.message : '配置读取失败，请重试'
+  } finally {
+    if (!request.signal.aborted) detailLoading.value = false
+  }
+}
+
+async function loadTaskDetail() {
+  const request = ++summaryRequest
+  resetIssuePage()
+  loading.value = true
+  codeGroupLoadError.value = ''
+  try {
+    const data = await api.redemption.taskSummary(String(route.params.taskId))
+    if (request !== summaryRequest) return
     const campaignById = new Map(data.campaigns.map(c => [String(c.id), c]))
     const members = data.batches.flatMap(detail => { const campaign = campaignById.get(String(detail.batch.campaignId)); return campaign ? [{ campaign, detail }] : [] })
-    campaigns.value = data.campaigns; codeGroups.value = members; selectedTaskMembers.value = members
+    campaigns.value = data.campaigns
+    codeGroups.value = members
+    selectedTaskMembers.value = members
     const batchId = String(route.query.batch || activeTaskBatchId.value)
     selectedGroup.value = members.find(m => String(m.detail.batch.id) === batchId) || members[0]
     activeTaskBatchId.value = String(selectedGroup.value?.detail.batch.id || '')
-    clearFailedIssueSelection()
-    verifyDetailPublication(selectedGroup.value)
     if (!members.length) codeGroupLoadError.value = '此任务暂无配置'
-  } catch (error) { codeGroupLoadError.value = error instanceof Error ? error.message : '任务读取失败，请重试' }
-  finally { loading.value = false }
+    else {
+      verifyDetailPublication(selectedGroup.value)
+      void loadIssuePage()
+    }
+  } catch (error) {
+    if (request === summaryRequest) {
+      selectedGroup.value = undefined
+      codeGroupLoadError.value = error instanceof Error ? error.message : '任务读取失败，请重试'
+    }
+  } finally {
+    if (request === summaryRequest) loading.value = false
+  }
 }
-const filteredDetailIssues = computed(() => (selectedGroup.value?.detail.issues || []).filter(issue => {
-  const text = detailSearch.value.trim().toLowerCase()
-  return (!text || [issue.remoteConfigurationId, issue.redemptionCode, issue.tierName, issue.remoteConfigurationName, issue.remoteConfigurationRemark, issueRemark(issue)].some(value => String(value || '').toLowerCase().includes(text)))
-    && (!detailDate.value || issue.claimDate === detailDate.value)
-    && (!detailStatus.value || issueStatus(issue).text === detailStatus.value)
-}))
-const detailStatusOptions = computed(() => [...new Set((selectedGroup.value?.detail.issues || []).map(issue => issueStatus(issue).text))])
+
+const workflowLabels: Record<string, string> = {
+  STOPPED: '已终止', FAILED: '生成失败', PENDING_CREATION: '待创建', CREATED: '已创建',
+  PUBLISHED: '已发布', CODE_IMPORTED: '兑换码已下载', CREATING_REMOTE: '生成中',
+  REMOTE_DELETE_PENDING: '删除结果待核对', REMOTE_DELETED: '远端配置已删除',
+  REWARD_CHECK_REQUIRED: '奖励待核验', REWARD_CONFIRM_REQUIRED: '奖励待确认', RECOVERY_REQUIRED: '待恢复',
+}
+const detailStatusOptions = computed(() => [...new Set((selectedGroup.value?.detail.issues || [])
+  .map(issue => issue.workflowStatus).filter((value) => value !== undefined))])
 function selectableDetailIssue(issue: RedemptionCodeIssue) {
   if (reconcilingDeletionResults.value) return false
-  return isFailedRemoteCreation(issue) || Boolean(canGenerate.value && issue.remoteConfigurationId)
+  return Boolean(canGenerate.value && (issue.remoteConfigurationId || (selectedGroup.value && !stopped(selectedGroup.value) && isFailedRemoteCreation(issue))))
 }
 function updateDetailSelection(rows: RedemptionCodeIssue[]) {
   updateSelectedFailedIssues(rows)
@@ -2040,7 +2132,13 @@ function showTaskDeletion(issueIds?: Array<string | number>, startNew = true) {
   deletionPanelKey.value++; detailPane.value = 'deletion'
 }
 function closeTaskDeletion() { taskDeletionTarget.value = undefined; detailPane.value = 'configurations' }
-watch([detailSearch, detailDate, detailStatus], clearFailedIssueSelection)
+watch([detailSearch, detailDate, detailStatus], () => {
+  resetIssuePage()
+  detailPage.value = 1
+  detailTotal.value = 0
+  detailLoading.value = true
+  detailTimer = window.setTimeout(() => void loadIssuePage(1), 300)
+})
 
 async function openTaskDetail(task: CodeGroupTask, preferredBatchId?: string | number) {
   clearFailedIssueSelection()
@@ -2056,9 +2154,11 @@ async function openTaskDetail(task: CodeGroupTask, preferredBatchId?: string | n
 
 function selectTaskMember(batchId: string | number) {
   const member = selectedTaskMembers.value.find((item) => String(item.detail.batch.id) === String(batchId))
-  if (member) {
-    clearFailedIssueSelection()
+  if (member && selectedGroup.value?.detail.batch.id !== member.detail.batch.id) {
     selectedGroup.value = member
+    detailTotal.value = 0
+    if (detailStatus.value && !detailStatusOptions.value.some(status => status === detailStatus.value)) detailStatus.value = ''
+    else void loadIssuePage(1)
     verifyDetailPublication(member)
     if (detailMode.value) void router.replace({ query: { ...route.query, batch: String(batchId) } })
   }
@@ -2071,6 +2171,11 @@ function replaceCodeGroup(replacement: CodeGroupRow) {
   if (selectedGroup.value?.detail.batch.id === replacement.detail.batch.id) {
     selectedGroup.value = replacement
     clearFailedIssueSelection()
+    if (detailMode.value) {
+      resetIssuePage()
+      detailLoading.value = true
+      detailTimer = window.setTimeout(() => void loadIssuePage(), 200)
+    }
   }
 }
 
@@ -2223,7 +2328,7 @@ async function reconcileSelectedDeletions() {
   const group = selectedGroup.value
   if (!group || !canGenerate.value || reconcilingDeletionResults.value || deletingIssueId.value) return
   const selected = new Set(selectedDeletionReconcileIds.value.map(String))
-  const issues = group.detail.issues.filter(issue => selected.has(String(issue.id)) && issue.remoteConfigurationId && deletionHeld(issue))
+  const issues = detailRows.value.filter(issue => selected.has(String(issue.id)) && issue.remoteConfigurationId && deletionHeld(issue))
   if (!issues.length) return
   reconcilingDeletionResults.value = true
   deletionReconcileBatchId.value = String(group.detail.batch.id)
@@ -2333,6 +2438,7 @@ async function inspectMissingConfigurations(onlyIssue?: RedemptionCodeIssue) {
   }
 }
 async function refreshRecoveryGroups() {
+  if (detailMode.value) return loadTaskDetail()
   const members = selectedTaskMembers.value.length ? [...selectedTaskMembers.value] : selectedGroup.value ? [selectedGroup.value] : []
   for (const member of members) {
     try { replaceCodeGroup({ campaign: member.campaign, detail: await api.redemption.batch(member.detail.batch.id) }) } catch { /* the persistent journal remains available on refresh */ }
@@ -2400,7 +2506,15 @@ async function rebuildMissingConfigurations() {
 
 const reusingConfigurations = ref(false)
 const reuseCheckErrors = ref<Record<string, string>>({})
+function canInspectCreation(group: CodeGroupRow) {
+  if (!canGenerate.value || stopped(group)) return false
+  return group.detail.issues.some(issue => issue.overviewCount === undefined
+    ? canReuseExistingConfiguration(issue)
+    : (needsCreationReconciliation(issue) || !issue.overviewHasConfiguration)
+      && ['FAILED', 'PENDING_CREATION', 'CREATING_REMOTE', 'CREATED'].includes(issue.workflowStatus || ''))
+}
 function canReuseExistingConfiguration(issue: RedemptionCodeIssue) {
+  if (selectedGroup.value && stopped(selectedGroup.value)) return false
   return canGenerate.value && issue.overviewCount === undefined && !issue.reusedFromIssueId && issue.rowVersion !== undefined
     && (needsCreationReconciliation(issue) || !issue.remoteConfigurationId)
     && ['PENDING_CREATION', 'FAILED', 'CREATING_REMOTE', 'CREATED'].includes(issue.workflowStatus || '')
@@ -2827,6 +2941,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  summaryRequest++
+  resetIssuePage()
   chooseDownload()
   finishRegistration()
   deletionReconcileDisposed = true
@@ -2912,8 +3028,8 @@ onUnmounted(() => {
                   <el-button link type="primary" size="small" :loading="row.members.some(isProcessing)" @click="navigateTaskDetail(row.taskId)">查看任务</el-button>
                   <el-button v-if="row.members.some(canLinkExternal)" link type="primary" size="small" @click="openExternalPublication(row)">已手动发布</el-button>
                   <el-button link type="primary" size="small" @click="openClaimStatistics(row)">领取统计</el-button>
-                  <el-button v-if="canGenerate && taskRecoveries(row).length" link type="warning" size="small" @click="openTaskRecovery(row)">重试并重建（{{ taskRecoveries(row).length }}）</el-button>
-                  <el-button v-if="canGenerate" link type="primary" size="small" @click="openTaskRewardPolicies(row)">核验实际奖励</el-button>
+                  <el-button v-if="canGenerate && !row.members.some(stopped) && taskRecoveries(row).length" link type="warning" size="small" @click="openTaskRecovery(row)">重试并重建（{{ taskRecoveries(row).length }}）</el-button>
+                  <el-button v-if="canGenerate && !row.members.some(stopped)" link type="primary" size="small" @click="openTaskRewardPolicies(row)">核验实际奖励</el-button>
                   <el-button v-if="canGenerate" link type="danger" size="small" @click="taskDeletionTarget = { taskId: row.taskId, taskNumber: taskDisplayId(row) }">批量删除</el-button>
                   <el-button v-if="taskPendingCreationCount(row)" link type="warning" size="small" :disabled="!canOpenPendingCreationTask(row)" @click="openPendingCreationTask(row)">处理待创建（{{ taskPendingCreationCount(row) }}）</el-button>
                   <template v-if="!isMultiMarketTask(row)">
@@ -2988,7 +3104,7 @@ onUnmounted(() => {
               <el-radio value="TG_DELIVERY">TG投放专用</el-radio>
               <el-radio value="MINI_GAME">小游戏</el-radio>
             </el-radio-group>
-            <p v-if="isMiniGame()" class="field-note">例如 12 月 15 日生成「小游戏1215」，码串形如 1215raj5836。四个盘口共用同一码串，每个盘口限领一次，当天有效。</p>
+            <p v-if="isMiniGame()" class="field-note">兑换日期（MMdd）+ rajg + 四位随机数（1000–9999）。例如 12 月 15 日生成「小游戏1215」，码串形如 1215rajg5836。四个盘口共用同一码串，每个盘口限领一次，当天有效。</p>
             <p v-else class="field-note">日充值只核验开始兑换日前一天的充值金额；代理类型将按生效首日生成名称。TG投放专用按开始兑换日期和盘口分别编号，例如 TG投放专用121101，并创建远端普通兑换码。兑换码实际有效期以上方规则为准。</p>
             <p v-if="isTgDelivery()" class="field-note">手机号绑定沿用当前默认设置，请在其他创建参数中核对。</p>
           </el-form-item>
@@ -3248,7 +3364,10 @@ onUnmounted(() => {
         <el-tabs v-if="selectedTaskMembers.length > 1" v-model="activeTaskBatchId" class="task-market-tabs" @tab-change="selectTaskMember">
           <el-tab-pane v-for="member in selectedTaskMembers" :key="member.detail.batch.id" :name="String(member.detail.batch.id)" :label="taskMemberLabel(member)" />
         </el-tabs>
-        <p v-if="selectedTaskMembers.length > 1" class="field-note task-detail-note">各盘口保留独立的远端创建、发布与下载进度；系统会按盘口顺序完成创建，所有盘口完成后可在任务列表下载同一份多 Sheet Excel。</p>
+        <el-alert v-if="stopped(selectedGroup)" type="info" show-icon :closable="false"
+          title="任务已终止，不再创建或重试。已创建的远端配置仍保留，终止任务不会删除配置。" />
+        <p v-else-if="selectedTaskMembers.length > 1 && selectedGroup.detail.batch.redemptionType === 'MINI_GAME'" class="field-note task-detail-note">四个盘口共用同一组兑换码，全部完成后可在任务列表下载一份 Excel。</p>
+        <p v-else-if="selectedTaskMembers.length > 1" class="field-note task-detail-note">各盘口保留独立的远端创建、发布与下载进度；系统会按盘口顺序完成创建，所有盘口完成后可在任务列表下载同一份多 Sheet Excel。</p>
         <div v-if="canContinuePendingCreation(selectedGroup)" class="repair-action-strip" role="status">
           <span>当前盘口还有 {{ countIssues(uncreatedIssues(selectedGroup)) }} 条配置待创建，可继续处理。</span>
           <el-button type="warning" :loading="continuingCreationBatchId === selectedGroup.detail.batch.id" :disabled="isProcessing(selectedGroup) || continuingCreationBatchId !== undefined" @click="continuePendingCreation(selectedGroup)">继续创建剩余配置（{{ countIssues(uncreatedIssues(selectedGroup)) }}）</el-button>
@@ -3257,20 +3376,20 @@ onUnmounted(() => {
           <span>{{ repairReadyForPublish(selectedGroup) ? '补齐配置已创建，尚未再次发布；请选择发布方式。' : '缺失配置仍在补齐；完成后再选择发布方式。' }}</span>
           <el-button v-if="canContinueRepair(selectedGroup)" type="warning" :loading="resolvingMissingBatchId === selectedGroup.detail.batch.id || publishing" @click="handleRepairAction(selectedGroup)">{{ repairActionLabel(selectedGroup) }}</el-button>
         </div>
-        <div v-if="selectedGroup.detail.issues.some(canReuseExistingConfiguration)" class="repair-action-strip">
+        <div v-if="canInspectCreation(selectedGroup)" class="repair-action-strip">
           <span>创建时阅览确认过的同码记录会随任务保存，刷新页面、继续创建和重试会自动沿用；同一任务不因历史同码记录变化再次要求确认。</span>
           <el-button type="primary" :loading="checkingRewardPolicy" :disabled="applyingRewardPolicy" @click="inspectRewardPolicies()">核验并对齐实际奖励</el-button>
           <el-button type="warning" :loading="checkingRecovery" :disabled="rebuildingMissing" @click="inspectMissingConfigurations()">核验缺失 / 重试重建</el-button>
           <el-button type="primary" :loading="reusingConfigurations" :disabled="isProcessing(selectedGroup)" @click="reuseExistingConfigurations()">核验并复用已有配置</el-button>
         </div>
-        <div v-if="canLinkExternal(selectedGroup)" class="repair-action-strip">
+        <div v-if="canLinkExternal(selectedGroup) || needsExternalCheck(selectedGroup)" class="repair-action-strip">
           <span>已在远端后台手动发布？关联当前盘口的发布记录后再下载兑换码。</span>
-          <el-button type="primary" plain @click="openExternalPublication(selectedGroup)">{{ externalActionLabel(selectedGroup) }}</el-button>
+          <el-button type="primary" plain :loading="checkingExternal" @click="openDetailExternalPublication(selectedGroup)">{{ needsExternalCheck(selectedGroup) ? '核对入库记录并登记' : externalActionLabel(selectedGroup) }}</el-button>
         </div>
         <div class="task-summary-strip">
           <div><span>当前盘口</span><strong>{{ remoteMarketLabel(selectedGroup) }}</strong></div>
           <div><span>兑换类型 / 日期</span><strong>{{ redemptionTypeLabel(selectedGroup.detail.batch.redemptionType) }}</strong><small>{{ formatDate(selectedGroup.detail.batch.claimDateFrom) }} 至 {{ formatDate(selectedGroup.detail.batch.claimDateTo) }}</small></div>
-          <div><span>配置进度</span><strong>{{ confirmedConfigurationCount(selectedGroup) }} / {{ selectedGroup.detail.issues.length }}</strong><small>{{ codeAcquisitionStatus(selectedGroup) }}</small></div>
+          <div><span>配置进度</span><strong>{{ confirmedConfigurationCount(selectedGroup) }} / {{ countIssues(selectedGroup.detail.issues) }}</strong><small>{{ codeAcquisitionStatus(selectedGroup) }}</small></div>
           <div><span>发布状态</span><el-tag :type="groupStatus(selectedGroup).type">{{ groupStatus(selectedGroup).text }}</el-tag></div>
         </div>
         <details class="task-parameters"><summary>查看完整任务参数、标签与核验说明</summary>
@@ -3295,17 +3414,17 @@ onUnmounted(() => {
         </el-descriptions>
         </details>
         <el-alert v-if="selectedGroup.detail.batch.remotePublishError" class="group-detail-error" type="error" :closable="false" show-icon>{{ selectedGroup.detail.batch.remotePublishError }}</el-alert>
-        <div class="task-detail-views"><el-button :type="detailPane === 'configurations' ? 'primary' : 'default'" @click="closeTaskDeletion">配置列表（{{ selectedGroup.detail.issues.length }}）</el-button><el-button v-if="canGenerate" :type="detailPane === 'deletion' ? 'primary' : 'default'" @click="showTaskDeletion(undefined, false)">删除进度与结果</el-button></div>
+        <div class="task-detail-views"><el-button :type="detailPane === 'configurations' ? 'primary' : 'default'" @click="closeTaskDeletion">配置列表（{{ countIssues(selectedGroup.detail.issues) }}）</el-button><el-button v-if="canGenerate" :type="detailPane === 'deletion' ? 'primary' : 'default'" @click="showTaskDeletion(undefined, false)">删除进度与结果</el-button></div>
         <RedemptionTaskDeletionDialog v-if="detailPane === 'deletion' && taskDeletionTarget" :key="deletionPanelKey" :task-id="taskDeletionTarget.taskId" :task-number="taskDeletionTarget.taskNumber" :issue-ids="taskDeletionTarget.issueIds" :start-new="taskDeletionTarget.startNew" embedded read-only-open @close="closeTaskDeletion" @changed="refreshRecoveryGroups" />
         <section v-if="detailPane === 'configurations'" class="task-configurations">
         <div class="task-config-filters">
           <el-input v-model="detailSearch" clearable placeholder="搜索兑换码、配置 ID 或档位" aria-label="搜索配置" />
           <el-date-picker v-model="detailDate" type="date" clearable value-format="YYYY-MM-DD" placeholder="开始兑换日" aria-label="筛选开始兑换日" />
-          <el-select v-model="detailStatus" clearable placeholder="全部状态" aria-label="筛选配置状态"><el-option v-for="status in detailStatusOptions" :key="status" :value="status" :label="status" /></el-select>
-          <span>{{ filteredDetailIssues.length }} / {{ selectedGroup.detail.issues.length }} 条配置</span>
+          <el-select v-model="detailStatus" clearable placeholder="全部状态" aria-label="筛选配置状态"><el-option v-for="status in detailStatusOptions" :key="status" :value="status" :label="workflowLabels[status] || status" /></el-select>
+          <span>{{ detailTotal }} / {{ countIssues(selectedGroup.detail.issues) }} 条配置</span>
         </div>
         <div class="task-selection-bar">
-          <span>已选：可删除 {{ selectedDeletionIds.length }} 条 · 可核对删除结果 {{ selectedDeletionReconcileIds.length }} 条</span>
+          <span>本页已选：可删除 {{ selectedDeletionIds.length }} 条 · 可核对删除结果 {{ selectedDeletionReconcileIds.length }} 条</span>
           <el-button v-if="canGenerate" type="primary" :loading="reconcilingDeletionResults" :disabled="!selectedDeletionReconcileIds.length || Boolean(deletingIssueId)" @click="reconcileSelectedDeletions">核对已选删除结果（{{ selectedDeletionReconcileIds.length }}）</el-button>
           <el-button v-if="canGenerate" type="danger" :disabled="!selectedDeletionIds.length || reconcilingDeletionResults || Boolean(deletingIssueId)" @click="showTaskDeletion(selectedDeletionIds)">删除已选（{{ selectedDeletionIds.length }}）</el-button>
           <el-button :disabled="reconcilingDeletionResults || (!selectedDeletionIds.length && !selectedDeletionReconcileIds.length && !selectedFailedIssueCount)" @click="clearFailedIssueSelection">清除选择</el-button>
@@ -3324,7 +3443,10 @@ onUnmounted(() => {
           <el-button type="warning" :disabled="!selectedFailedIssueCount || isRepairing(selectedGroup)" :loading="retryingSelectedFailedTasks" @click="retrySelectedFailedRemoteCreations">批量重试已选（{{ selectedFailedIssueCount }}）</el-button>
         </div>
         <p class="field-note">展开行首箭头可查看完整生效时间、配置备注、标签与核验说明。</p>
-        <el-table ref="failedIssueTable" :data="filteredDetailIssues" row-key="id" class="group-detail-table" height="clamp(320px, 56vh, 780px)" @selection-change="updateDetailSelection">
+        <el-alert v-if="detailError" type="error" show-icon :closable="false" :title="detailError">
+          <el-button link type="primary" @click="loadIssuePage()">重新加载本页</el-button>
+        </el-alert>
+        <el-table v-else ref="failedIssueTable" v-loading="detailLoading" :data="detailRows" row-key="id" class="group-detail-table" height="clamp(320px, 56vh, 780px)" @selection-change="updateDetailSelection">
           <el-table-column type="selection" width="44" fixed="left" :selectable="selectableDetailIssue" />
           <el-table-column type="expand" width="44"><template #default="{ row }"><dl class="configuration-expanded">
             <div><dt>远端配置名称</dt><dd>{{ row.remoteConfigurationName || '—' }}</dd></div>
@@ -3342,8 +3464,13 @@ onUnmounted(() => {
           <el-table-column label="任务奖励" width="110"><template #default="{ row }">{{ formatAmount(row.bonusAmount) }}–{{ formatAmount(row.bonusMaxAmount || row.bonusAmount) }}</template></el-table-column>
           <el-table-column label="每码领取上限" width="116"><template #default="{ row }">{{ reusedIssueLimitLabel(selectedGroup, row) }}</template></el-table-column>
           <el-table-column label="状态" width="116"><template #default="{ row }"><el-tag :type="issueStatus(row).type" size="small">{{ issueStatus(row).text }}</el-tag></template></el-table-column>
-          <el-table-column label="操作" width="188" :fixed="narrowTaskDetail ? undefined : 'right'"><template #default="{ row }"><div class="configuration-row-actions"><el-button v-if="canGenerate && row.remoteConfigurationId" link type="danger" :loading="deletingIssueId === row.id" :disabled="Boolean(deletingIssueId) || reconcilingDeletionResults" @click="deleteRemoteConfiguration(row)">{{ deletionHeld(row) ? '核对删除结果' : '删除配置' }}</el-button><el-button v-if="canGenerate && !deletionHeld(row)" link type="primary" :disabled="checkingRewardPolicy || applyingRewardPolicy" @click="inspectRewardPolicies(row)">核验奖励</el-button><el-button v-if="canGenerate && !deletionHeld(row)" link type="warning" :disabled="checkingRecovery || rebuildingMissing" @click="inspectMissingConfigurations(row)">{{ row.recovery ? '核验 / 重试重建' : '核验缺失' }}</el-button><el-button v-if="canCreatePendingRemoteConfiguration(row)" link type="primary" :loading="retryingIssueId === row.id" @click="createOnePendingRemoteConfiguration(row)">创建此配置</el-button><el-button v-if="canReuseExistingConfiguration(row)" link type="primary" :loading="reusingConfigurations" @click="reuseExistingConfigurations(row)">核验复用</el-button><el-button v-if="canRetryRemoteCreation(row)" link type="primary" :loading="retryingIssueId === row.id" :disabled="retryingSelectedFailedTasks" @click="retryRemoteCreation(row)">{{ row.workflowStatus === 'CREATING_REMOTE' ? '恢复重试' : '重试创建' }}</el-button></div></template></el-table-column>
+          <el-table-column label="操作" width="188" :fixed="narrowTaskDetail ? undefined : 'right'"><template #default="{ row }"><div class="configuration-row-actions"><el-button v-if="canGenerate && row.remoteConfigurationId" link type="danger" :loading="deletingIssueId === row.id" :disabled="Boolean(deletingIssueId) || reconcilingDeletionResults" @click="deleteRemoteConfiguration(row)">{{ deletionHeld(row) ? '核对删除结果' : '删除配置' }}</el-button><el-button v-if="canGenerate && !stopped(selectedGroup) && !deletionHeld(row)" link type="primary" :disabled="checkingRewardPolicy || applyingRewardPolicy" @click="inspectRewardPolicies(row)">核验奖励</el-button><el-button v-if="canGenerate && !stopped(selectedGroup) && !deletionHeld(row)" link type="warning" :disabled="checkingRecovery || rebuildingMissing" @click="inspectMissingConfigurations(row)">{{ row.recovery ? '核验 / 重试重建' : '核验缺失' }}</el-button><el-button v-if="canCreatePendingRemoteConfiguration(row)" link type="primary" :loading="retryingIssueId === row.id" @click="createOnePendingRemoteConfiguration(row)">创建此配置</el-button><el-button v-if="canReuseExistingConfiguration(row)" link type="primary" :loading="reusingConfigurations" @click="reuseExistingConfigurations(row)">核验复用</el-button><el-button v-if="canRetryRemoteCreation(row)" link type="primary" :loading="retryingIssueId === row.id" :disabled="retryingSelectedFailedTasks" @click="retryRemoteCreation(row)">{{ row.workflowStatus === 'CREATING_REMOTE' ? '恢复重试' : '重试创建' }}</el-button></div></template></el-table-column>
         </el-table>
+        <el-pagination v-if="detailTotal > 0" class="task-issue-pagination" background
+          :layout="narrowTaskDetail ? 'prev, pager, next' : 'total, sizes, prev, pager, next, jumper'"
+          :pager-count="narrowTaskDetail ? 5 : 7" :page-sizes="[20, 50, 100, 200]"
+          :current-page="detailPage" :page-size="detailPageSize" :total="detailTotal"
+          @update:current-page="loadIssuePage($event)" @update:page-size="loadIssuePage(1, $event)" />
         </section>
         <div class="drawer-actions">
           <el-button v-if="hasPendingPublishReservation(selectedGroup)" type="warning" :loading="recoveringPublishId === selectedGroup.detail.batch.id" @click="recoverPublishReservation(selectedGroup)">恢复发布</el-button>
@@ -3375,6 +3502,7 @@ onUnmounted(() => {
 .task-parameters summary { cursor: pointer; padding: 8px 0; color: var(--el-color-primary); font-size: 13px; }
 .task-detail-views { display: flex; gap: 8px; margin-bottom: 16px; }
 .task-detail-views :deep(.el-button + .el-button), .task-selection-bar :deep(.el-button + .el-button) { margin-left: 0; }
+.task-issue-pagination { margin-top: 16px; justify-content: flex-end; flex-wrap: wrap; row-gap: 8px; }
 .task-config-filters { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .task-config-filters > .el-input { width: 300px; }
 .task-config-filters > .el-select { width: 180px; }

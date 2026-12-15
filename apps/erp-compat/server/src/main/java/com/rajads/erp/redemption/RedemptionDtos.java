@@ -172,6 +172,8 @@ public final class RedemptionDtos {
         public int importedCodeCount() { return importedCount * codesPerGroup(); }
         private int codesPerGroup() { return remoteOptions == null || remoteOptions.keyNumber() == null ? 1 : remoteOptions.keyNumber(); }
     }
+    public record TaskSummaryResponse(List<CampaignResponse> campaigns, List<BatchSummaryResponse> batches) { }
+    public record IssuePageResponse(List<CodeIssueResponse> issues, int page, int pageSize, long total) { }
     public record TaskDetailResponse(List<CampaignResponse> campaigns, List<BatchDetailResponse> batches) { }
 
     public record BatchDetailResponse(BatchResponse batch, List<CodeIssueResponse> issues, boolean allImportedDirectly) {

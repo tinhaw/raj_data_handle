@@ -106,6 +106,21 @@ public class RedemptionController {
     @PreAuthorize("hasAuthority('REDEMPTION_VIEW')")
     public List<RedemptionDtos.BatchSummaryResponse> batchSummaries() { return service.batchSummaries(); }
 
+    @GetMapping("/tasks/{taskId}/summary")
+    @PreAuthorize("hasAuthority('REDEMPTION_VIEW')")
+    public RedemptionDtos.TaskSummaryResponse taskSummary(@PathVariable Long taskId) {
+        return service.taskSummary(taskId);
+    }
+
+    @GetMapping("/tasks/{taskId}/batches/{batchId}/issues")
+    @PreAuthorize("hasAuthority('REDEMPTION_VIEW')")
+    public RedemptionDtos.IssuePageResponse taskIssues(@PathVariable Long taskId, @PathVariable Long batchId,
+            @RequestParam(defaultValue = "1") int page, @RequestParam(defaultValue = "50") int pageSize,
+            @RequestParam(required = false) LocalDate claimDate, @RequestParam(required = false) String status,
+            @RequestParam(required = false) String search) {
+        return service.taskIssues(taskId, batchId, page, pageSize, claimDate, status, search);
+    }
+
     @GetMapping("/tasks/{taskId}")
     @PreAuthorize("hasAuthority('REDEMPTION_VIEW')")
     public RedemptionDtos.TaskDetailResponse taskDetail(@PathVariable Long taskId) { return service.taskDetail(taskId); }
@@ -197,25 +212,41 @@ public class RedemptionController {
 
     @GetMapping("/tasks/{taskId}/deletion")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
-    public RedemptionTaskDeletionService.View taskDeletionLatest(@PathVariable Long taskId) { return taskDeletions.latest(taskId); }
+    public RedemptionTaskDeletionService.View taskDeletionLatest(@PathVariable Long taskId,
+            @RequestParam(defaultValue="0") int page) {
+        var plan = taskDeletions.latest(taskId);
+        return plan == null ? null : plan.page(page, false);
+    }
 
     @PostMapping("/tasks/{taskId}/deletion/preview")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
-    public RedemptionTaskDeletionService.View taskDeletionPreview(@PathVariable Long taskId, @Valid @RequestBody(required=false) RedemptionTaskDeletionService.Preview request) { return taskDeletions.preview(taskId,request); }
+    public RedemptionTaskDeletionService.View taskDeletionPreview(@PathVariable Long taskId, @Valid @RequestBody(required=false) RedemptionTaskDeletionService.Preview request,
+            @RequestParam(defaultValue="false") boolean paged) {
+        return taskDeletions.preview(taskId,request).page(paged ? 1 : 0,false);
+    }
 
     @PostMapping("/tasks/{taskId}/deletion/{jobId}/shared-preview")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionTaskDeletionService.View taskSharedDeletionPreview(@PathVariable Long taskId,@PathVariable Long jobId,
-            @Valid @RequestBody RedemptionTaskDeletionService.SharedPreview request) { return taskDeletions.previewShared(taskId,jobId,request); }
+            @Valid @RequestBody RedemptionTaskDeletionService.SharedPreview request,
+            @RequestParam(defaultValue="false") boolean paged) {
+        return taskDeletions.previewShared(taskId,jobId,request).page(paged ? 1 : 0,false);
+    }
 
     @GetMapping("/tasks/{taskId}/deletion/{jobId}")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
-    public RedemptionTaskDeletionService.View taskDeletionGet(@PathVariable Long taskId,@PathVariable Long jobId) { return taskDeletions.get(taskId,jobId); }
+    public RedemptionTaskDeletionService.View taskDeletionGet(@PathVariable Long taskId,@PathVariable Long jobId,
+            @RequestParam(defaultValue="0") int page, @RequestParam(defaultValue="false") boolean sharedOnly) {
+        return taskDeletions.get(taskId,jobId).page(page,sharedOnly);
+    }
 
     @PostMapping("/tasks/{taskId}/deletion/{jobId}/confirm")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
     public RedemptionTaskDeletionService.View taskDeletionConfirm(@PathVariable Long taskId,@PathVariable Long jobId,
-            @RequestBody RedemptionTaskDeletionService.Confirm request) { return taskDeletions.confirm(taskId,jobId,request); }
+            @RequestBody RedemptionTaskDeletionService.Confirm request,
+            @RequestParam(defaultValue="false") boolean paged) {
+        return taskDeletions.confirm(taskId,jobId,request).page(paged ? 1 : 0,false);
+    }
 
     @PostMapping("/tasks/{taskId}/deletion/{jobId}/next")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
@@ -223,7 +254,24 @@ public class RedemptionController {
 
     @PostMapping("/tasks/{taskId}/deletion/{jobId}/reconcile")
     @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
-    public RedemptionTaskDeletionService.View taskDeletionReconcile(@PathVariable Long taskId,@PathVariable Long jobId) { return taskDeletions.reconcile(taskId,jobId); }
+    public RedemptionTaskDeletionService.View taskDeletionReconcile(@PathVariable Long taskId,@PathVariable Long jobId,
+            @RequestParam(defaultValue="false") boolean paged) {
+        return taskDeletions.reconcile(taskId,jobId).page(paged ? 1 : 0,false);
+    }
+
+    @PostMapping("/tasks/{taskId}/deletion/{jobId}/step")
+    @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
+    public RedemptionTaskDeletionService.View taskDeletionStep(@PathVariable Long taskId,@PathVariable Long jobId,
+            @Valid @RequestBody RedemptionTaskDeletionService.Step step) {
+        return taskDeletions.next(taskId,jobId,step);
+    }
+
+    @PostMapping("/tasks/{taskId}/deletion/{jobId}/restart-preview")
+    @PreAuthorize("hasAuthority('REDEMPTION_MANAGE') and hasAuthority('REDEMPTION_GENERATE')")
+    public RedemptionTaskDeletionService.View taskDeletionRestart(@PathVariable Long taskId,@PathVariable Long jobId,
+            @RequestParam Long rowVersion) {
+        return taskDeletions.restartPreview(taskId,jobId,rowVersion).page(1,false);
+    }
 
     @PostMapping("/code-tasks/{issueId}/remote-download-step")
     @PreAuthorize("hasAuthority('REDEMPTION_GENERATE')")

@@ -161,7 +161,7 @@ public class RedemptionCodeExcelExporter {
                 if (!"CODE_IMPORTED".equals(issue.workflowStatus()) || issue.redemptionCodes().size() != 1
                         || issue.claimDate().isBefore(first.from()) || issue.claimDate().isAfter(first.to())) throw gameIncomplete();
                 String code = issue.redemptionCodes().getFirst();
-                MiniGameCodes.validateCode(issue.claimDate(), code);
+                MiniGameCodes.validateSavedCode(issue.claimDate(), code);
                 if (!daily.computeIfAbsent(issue.claimDate(), d -> new java.util.LinkedHashSet<>()).add(code))
                     throw gameIncomplete();
             }

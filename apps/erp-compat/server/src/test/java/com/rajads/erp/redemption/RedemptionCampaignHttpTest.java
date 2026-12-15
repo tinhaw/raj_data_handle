@@ -191,6 +191,11 @@ class RedemptionCampaignHttpTest {
                 .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON).content(draft))
                 .andExpect(status().isOk()).andReturn());
         assertThat(preview.at("/check/checkedCodes").asInt()).isEqualTo(16);
+        for (String date : List.of("2026-12-15", "2026-12-16")) {
+            for (var code : preview.get("codes").get(date)) {
+                assertThat(code.asText()).matches("12" + date.substring(8) + "rajg[1-9][0-9]{3}");
+            }
+        }
         var request = objectMapper.createObjectNode().put("dailyCount", 2);
         request.set("codes", preview.path("codes"));
         var groups = request.putArray("groups");
@@ -205,6 +210,12 @@ class RedemptionCampaignHttpTest {
                  "checkRegisterIp":true,"registerIpRewardLimit":1}}
                 """.formatted(id,id)));
         }
+        var oldPreview = request.deepCopy();
+        ((com.fasterxml.jackson.databind.node.ArrayNode) oldPreview.at("/codes/2026-12-15"))
+                .set(0, objectMapper.getNodeFactory().textNode("1215raj3000"));
+        mockMvc.perform(post(base + "/groups/mini-game").session(session)
+                .with(SecurityMockMvcRequestPostProcessors.csrf()).contentType(MediaType.APPLICATION_JSON).content(oldPreview.toString()))
+                .andExpect(status().isBadRequest());
         var invalid = request.deepCopy();
         ((com.fasterxml.jackson.databind.node.ObjectNode)invalid.at("/groups/3")).put("validToDayOffset",1);
         mockMvc.perform(post(base + "/groups/mini-game").session(session)

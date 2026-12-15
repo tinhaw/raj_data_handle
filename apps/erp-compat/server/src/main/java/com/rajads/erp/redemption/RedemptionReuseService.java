@@ -146,6 +146,7 @@ public class RedemptionReuseService {
         if (expectedVersion != null && !Objects.equals(issue.getRowVersion(), expectedVersion))
             throw ApiException.conflict("ISSUE_VERSION_CONFLICT", "任务已变化，请刷新后重试");
         var batch = batch(issue.getBatchId());
+        batch.requireCreationAllowed();
         if (batch.getRemoteConnectionId() == null) return null;
         if (issue.getReusedFromIssue() != null) return Context.linked(batch.getId());
         if (RemoteConfigurationIds.isValid(issue.getRemoteConfigurationId())) return null;
@@ -209,6 +210,7 @@ public class RedemptionReuseService {
         var owner = issue(context.ownerId());
         var batch = batch(target.getBatchId());
         entityManager.refresh(batch);
+        batch.requireCreationAllowed();
         if (!Objects.equals(target.getRowVersion(), context.issueVersion())
                 || !Objects.equals(owner.getRowVersion(), context.ownerVersion())
                 || !Objects.equals(owner.getRemoteConfigurationId(), context.configurationId())

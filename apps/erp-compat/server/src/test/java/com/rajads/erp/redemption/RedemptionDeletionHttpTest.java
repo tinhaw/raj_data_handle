@@ -217,6 +217,50 @@ class RedemptionDeletionHttpTest {
   return send(f.session(),bulkPath(f)+"/"+plan.path("id").asLong()+"/confirm",mapper.writeValueAsString(java.util.Map.of("rowVersion",plan.path("rowVersion").asLong(),"taskNumber",plan.path("taskNumber").asText(),"confirmed",true)));
  }
  private JsonNode bulkNext(Fixture f,JsonNode plan) throws Exception {return send(f.session(),bulkPath(f)+"/"+plan.path("id").asLong()+"/next","{}");}
+ @Test void pagedStepReturnsOneItemAndCannotCrossFromPreviewToExecution() throws Exception {
+  var f=multiFixture("DELTA");
+  var plan=send(f.session(),bulkPath(f)+"/preview?paged=true","{}");
+  var path=bulkPath(f)+"/"+plan.path("id").asLong();
+  var body=mapper.writeValueAsString(java.util.Map.of("phase","CHECKING","rowVersion",plan.path("rowVersion").asLong()));
+  var first=send(f.session(),path+"/step",body);
+  assertThat(first.path("items").size()).isEqualTo(1);
+  assertThat(first.at("/counts/total").asInt()).isEqualTo(2);
+  assertThat(first.at("/counts/ready").asInt()).isOne();
+  assertThat(first.at("/counts/checked").asInt()).isOne();
+  mvc.perform(post(path+"/step").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body))
+      .andExpect(status().isConflict());
+  var last=send(f.session(),path+"/step",mapper.writeValueAsString(java.util.Map.of("phase","CHECKING","rowVersion",first.path("rowVersion").asLong())));
+  assertThat(last.path("status").asText()).isEqualTo("CHECKED");
+  assertThat(last.path("items").size()).isEqualTo(1);
+  assertThat(last.at("/counts/ready").asInt()).isEqualTo(2);
+  assertThat(last.at("/items/0/issueId")).isNotEqualTo(first.at("/items/0/issueId"));
+  var confirmed=bulkConfirm(f,last);
+  mvc.perform(post(path+"/step").session(f.session()).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+      .content(mapper.writeValueAsString(java.util.Map.of("phase","CHECKING","rowVersion",confirmed.path("rowVersion").asLong()))))
+      .andExpect(status().isConflict());
+  mvc.perform(post(path+"/restart-preview").session(f.session()).with(csrf()).param("rowVersion",confirmed.path("rowVersion").asText()))
+      .andExpect(status().isConflict());
+  verify(executor,never()).deletion(any(),any(),any(),eq("execute"),any());
+ }
+
+ @Test void obsoleteSelectionCanOnlyRestartForTheSameIssueIds() throws Exception {
+  var f=multiFixture("STALE_SELECTION");
+  var plan=send(f.session(),bulkPath(f)+"/preview",mapper.writeValueAsString(java.util.Map.of("issueIds",java.util.List.of(f.alias()))));
+  jdbc.update("update erp_compat_redemption_code_issues set remote_configuration_id='9999' where id=?",f.owner());
+  mvc.perform(get(bulkPath(f)).session(f.session()).param("page","1")).andExpect(status().isOk())
+      .andExpect(jsonPath("$.data.scopeChanged").value(true));
+  var path=bulkPath(f)+"/"+plan.path("id").asLong()+"/restart-preview?rowVersion="+plan.path("rowVersion").asLong();
+  var updated=send(f.session(),path,"{}");
+  assertThat(updated.path("id")).isNotEqualTo(plan.path("id"));
+  assertThat(updated.path("selectedOnly").asBoolean()).isTrue();
+  assertThat(updated.path("sharedReview").asBoolean()).isFalse();
+  assertThat(updated.path("items").size()).isOne();
+  assertThat(updated.at("/items/0/issueId").asLong()).isEqualTo(f.alias());
+  assertThat(updated.at("/items/0/configurationId").asText()).isEqualTo("9999");
+  mvc.perform(post(path).session(f.session()).with(csrf())).andExpect(status().isConflict());
+  verifyNoInteractions(executor);
+ }
+
  @Test void taskDeletionDeduplicatesSharedOwnersAndDeletesAllItemsDespiteBatchVersionChanges() throws Exception {
   var f=multiFixture("ALL");
   // Include the original and its alias in this same visible task: one remote identity per date.
@@ -360,6 +404,23 @@ class RedemptionDeletionHttpTest {
   assertThat(result.at("/batches/1/batch/id").asLong()).isEqualTo(f.batch());
   assertThat(result.at("/batches/0/issues").size()).isEqualTo(2);
   assertThat(result.path("campaigns").size()).isEqualTo(2);
+  var path="/api/v1/redemption-campaigns/tasks/"+taskId(f);
+  var summary=mapper.readTree(mvc.perform(get(path+"/summary").session(f.session()))
+      .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
+  assertThat(summary.path("batches").size()).isEqualTo(2);
+  assertThat(summary.at("/batches/1/batch/importedCount").asInt()).isEqualTo(2);
+  assertThat(summary.at("/batches/1/issueSummaries/0/count").asInt()).isEqualTo(2);
+  assertThat(summary.toString()).doesNotContain("0905raj7days0");
+  var issues="/batches/"+f.batch()+"/issues";
+  var page=mapper.readTree(mvc.perform(get(path+issues).session(f.session())
+      .param("search","0906RAJ").param("status","CODE_IMPORTED"))
+      .andExpect(status().isOk()).andReturn().getResponse().getContentAsString()).path("data");
+  assertThat(page.path("pageSize").asInt()).isEqualTo(50);
+  assertThat(page.path("total").asInt()).isOne();
+  assertThat(page.at("/issues/0/redemptionCode").asText()).isEqualTo("0906raj7days0");
+  assertThat(page.at("/issues/0/reusedFromIssueId").asLong()).isPositive();
+  mvc.perform(get(path+issues).session(f.session()).param("page","0")).andExpect(status().isBadRequest());
+  mvc.perform(get("/api/v1/redemption-campaigns/tasks/999999999"+issues).session(f.session())).andExpect(status().isNotFound());
   mvc.perform(get("/api/v1/redemption-campaigns/tasks/999999999").session(f.session())).andExpect(status().isNotFound());
   verifyNoInteractions(executor);
  }

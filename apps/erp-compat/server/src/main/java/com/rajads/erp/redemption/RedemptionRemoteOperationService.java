@@ -68,6 +68,7 @@ public class RedemptionRemoteOperationService {
         try {
             var waitingBatch = tx().execute(status -> {
                 var issue = requireIssue(issueId);
+                if (issue.getBatchId() != null) requireBatch(issue.getBatchId()).requireCreationAllowed();
                 RedemptionDeletionService.requireAvailable(issue);
                 return RedemptionRewardCheck.pending(issue) || issue.getReusedFromIssue() != null ? issue.getBatchId() : null;
             });
@@ -491,6 +492,7 @@ public class RedemptionRemoteOperationService {
     private RemoteTaskContext reserveCreate(Long issueId, boolean retryFailed) {
         RedemptionCodeIssue issue = requireIssue(issueId);
         RedemptionCodeBatch batch = requireRemoteBatch(issue);
+        batch.requireCreationAllowed();
         if (RemoteConfigurationIds.needsReconciliation(issue)) throw RemoteConfigurationIds.unconfirmed(issue);
         if (recoveryRepository.countUnresolvedInTask(batch.getTaskId(), null) > 0)
             throw ApiException.conflict("RECOVERY_TASK_STOPPED", "本任务仍有重建结果待核对，已停止后续创建");
@@ -600,6 +602,7 @@ public class RedemptionRemoteOperationService {
         if (!retryFailed || !"FAILED".equals(issue.getWorkflowStatus())
                 || issue.getRemoteCreateReceiptId() == null || issue.getRemoteConfigurationId() != null) return null;
         RedemptionCodeBatch batch = requireRemoteBatch(issue);
+        batch.requireCreationAllowed();
         requireMatchingMarket(issue, remoteDirectory.requireEnabled(batch.getRemoteConnectionId()));
         issue.setWorkflowStatus("CREATING_REMOTE");
         return completeCreate(issueId, issue.getRemoteCreateReceiptId(), issue.getRemoteGroupKey(), null);

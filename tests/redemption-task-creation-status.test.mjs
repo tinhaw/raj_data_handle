@@ -161,14 +161,12 @@ test('creation loops, receipts and other outstanding requests block conflicting 
 
 test('the list recovery entry opens fresh details directly on RajSpin without any writes', async () => {
   const { task, context } = fixture()
-  const reads = []
-  const batch = context.api.redemption.batch
-  context.api.redemption.batch = async id => { reads.push(id); return batch(id) }
+  const calls = []
+  task.taskId = 99
+  context.navigateTaskDetail = async (taskId, batchId) => calls.push([taskId, batchId])
+  context.api.redemption.batch = async () => assert.fail('Navigation must not fetch full batches')
   await context.openPendingCreationTask(task)
-  assert.deepEqual(reads, [61, 62, 63])
-  assert.equal(context.selectedGroup.value.detail.batch.id, 63)
-  assert.equal(context.activeTaskBatchId.value, '63')
-  assert.equal(context.detailDrawerVisible.value, true)
+  assert.deepEqual(calls, [[99, 63]])
 })
 
 test('invalid receipts are shown as unconfirmed and excluded from success and retry counts', () => {

@@ -21,6 +21,7 @@ function fixture({ manage = true, failId, pending = false } = {}) {
   const context = vm.createContext({ String, Boolean, Error, Set,
     ref: value => ({ value }),
     canGenerate: { value: manage }, detailMode: { value: true },
+    detailRows: { value: issues }, stopped: () => false,
     selectedGroup: { value: { detail: { batch: { id: 'batch-one' }, issues } } },
     selectedDeletionIds: { value: [] }, selectedDeletionReconcileIds: { value: [] },
     updateSelectedFailedIssues: () => {}, isFailedRemoteCreation: issue => issue.workflowStatus === 'FAILED',

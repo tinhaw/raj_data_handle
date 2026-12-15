@@ -25,7 +25,7 @@ public class RedemptionCodeIssue {
     @Column(name = "campaign_id", nullable = false) private Long campaignId;
     @Column(name = "campaign_tier_id", nullable = false) private Long campaignTierId;
     @Column(name = "claim_date", nullable = false) private LocalDate claimDate;
-    @Column(name = "game_code", nullable = false, updatable = false, length = 11) private String gameCode = "";
+    @Column(name = "game_code", nullable = false, updatable = false, length = 12) private String gameCode = "";
     @Column(name = "tg_sequence") private Integer tgSequence;
     @Column(name = "deposit_window_start", nullable = false) private LocalDate depositWindowStart;
     @Column(name = "deposit_window_end", nullable = false) private LocalDate depositWindowEnd;

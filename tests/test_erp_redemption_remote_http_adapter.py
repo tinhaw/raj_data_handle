@@ -128,12 +128,13 @@ def test_download_rejects_incomplete_duplicate_or_invalid_codes(codes, expected_
         ("5.00", "7.00", "RW123ABC", 200),
         ("5", "7", "RW123ABC", 503),
         ("1", "3", "0818raj1002", 200),
+        ("1", "3", "0818rajg1002", 200),
     ],
 )
 async def test_http_adapter_maps_current_cloud_create_contract(
     minimum, maximum, gift_code, lookup_status
 ) -> None:
-    game = gift_code == "0818raj1002"
+    game = gift_code in {"0818raj1002", "0818rajg1002"}
     captured: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:

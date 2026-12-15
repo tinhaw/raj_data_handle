@@ -19,7 +19,7 @@ function setup(issues) {
   const messages = []
   const processing = new Set()
   const context = vm.createContext({
-    Error,
+    Error, selectedGroup: { value: undefined }, stopped: row => row.detail.batch.status === 'STOPPED',
     taskDuplicateReviews: new Map(), duplicateReviewResolve: undefined,
     duplicateReviewAcknowledged: { value: false }, duplicateDialogVisible: { value: false }, duplicateConflicts: { value: [] },
     canGenerate: { value: true }, continuingCreationBatchId: { value: undefined },

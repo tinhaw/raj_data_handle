@@ -48,7 +48,10 @@ public class RedemptionService {
 
     @Transactional(readOnly = true)
     public List<RedemptionDtos.CampaignResponse> campaigns() {
-        List<RedemptionCampaign> campaigns = campaignRepository.findAllByOrderByCreatedAtDesc();
+        return campaignResponses(campaignRepository.findAllByOrderByCreatedAtDesc());
+    }
+
+    private List<RedemptionDtos.CampaignResponse> campaignResponses(List<RedemptionCampaign> campaigns) {
         if (campaigns.isEmpty()) return List.of();
         List<Long> ids = campaigns.stream().map(RedemptionCampaign::getId).toList();
         Map<Long, List<RedemptionDtos.TierResponse>> tiers = new HashMap<>();
@@ -173,32 +176,112 @@ public class RedemptionService {
         return new RedemptionDtos.TaskDetailResponse(campaigns, batches.stream().map(this::batchDetail).toList());
     }
 
-    /** List payload grows with distinct states/audiences, not configuration dates. */
+    /** Only counts and status facts cross the wire. Keep full entities for exceptional shared/recovery states. */
+    @Transactional(readOnly = true)
+    public RedemptionDtos.TaskSummaryResponse taskSummary(Long taskId) {
+        var task = taskRepository.findById(taskId).orElseThrow(() -> ApiException.notFound("兑换码任务"));
+        var batches = batchRepository.findByTaskIdOrderByIdAsc(taskId);
+        if (batches.isEmpty()) return new RedemptionDtos.TaskSummaryResponse(List.of(), List.of());
+        var campaigns = campaignResponses(campaignRepository.findAllById(
+                batches.stream().map(RedemptionCodeBatch::getCampaignId).distinct().toList()));
+        Map<Long, RedemptionCodeBatch> byId = new LinkedHashMap<>();
+        Map<Long, Map<IssueSummaryKey, IssueTotals>> totals = new HashMap<>();
+        for (var batch : batches) {
+            byId.put(batch.getId(), batch);
+            totals.put(batch.getId(), new LinkedHashMap<>());
+        }
+        for (var fact : RedemptionTaskReadModel.facts(entityManager, byId.keySet())) {
+            var batch = byId.get(fact.batchId());
+            var error = fact.error();
+            boolean uncertain = RemoteConfigurationIds.needsReconciliation(fact.configurationId(), fact.referenceId(), error);
+            if (!uncertain && fact.receiptId() != null && !RemoteConfigurationIds.isValid(fact.receiptId())) {
+                uncertain = true;
+                error = RemoteConfigurationIds.unconfirmed().getMessage();
+            }
+            String workflow = displayWorkflow(batch, fact.workflow(), fact.configurationId(), fact.referenceId(), fact.receiptId(), uncertain);
+            String state = "STOPPED".equals(workflow) ? workflow : RedemptionRewardCheck.PENDING.contains(workflow) ? "PENDING" : fact.state();
+            var key = new IssueSummaryKey(state, workflow, error, uncertain, RemoteConfigurationIds.isAwaitingReview(error),
+                    fact.configurationId() != null, fact.referenceId() != null, parseLabelIds(fact.labels()), null);
+            totals.get(batch.getId()).computeIfAbsent(key, IssueTotals::new)
+                    .add(Math.toIntExact(fact.count()), fact.firstDate(), fact.configurationId(), batch.getStatus());
+        }
+        for (var issue : RedemptionTaskReadModel.exceptions(entityManager, byId.keySet())) {
+            var batch = byId.get(issue.getBatchId());
+            addSummary(totals.get(batch.getId()), issueResponse(issue, batch, false), batch.getStatus());
+        }
+        var summaries = batches.stream().map(batch -> {
+            var groups = totals.get(batch.getId()).values();
+            Map<String, Integer> counts = new HashMap<>();
+            for (var group : groups) {
+                if (!group.key.reconciliation()) counts.merge(group.key.workflowStatus(), group.count, Integer::sum);
+            }
+            var response = batchResponse(batch, counts.getOrDefault("PENDING_CREATION", 0), counts.getOrDefault("CREATED", 0),
+                    counts.getOrDefault("PUBLISHED", 0), counts.getOrDefault("CODE_IMPORTED", 0), task,
+                    counts.keySet().stream().anyMatch(RedemptionRewardCheck.PENDING::contains));
+            return new RedemptionDtos.BatchSummaryResponse(response, groups.stream().map(IssueTotals::response).toList());
+        }).toList();
+        return new RedemptionDtos.TaskSummaryResponse(campaigns, summaries);
+    }
+
+    @Transactional(readOnly = true)
+    public RedemptionDtos.IssuePageResponse taskIssues(Long taskId, Long batchId, int page, int pageSize,
+                                                       LocalDate date, String status, String search) {
+        var batch = requireBatch(batchId);
+        if (!Objects.equals(batch.getTaskId(), taskId)) throw ApiException.notFound("兑换码批次");
+        var rows = RedemptionTaskReadModel.page(entityManager, batch, page, pageSize, date, trimToNull(status),
+                trimToNull(search), row -> {
+                    var source = requireBatch(row.batchId());
+                    var description = RedemptionRemoteDescription.forFields(source, row.date(), row.sequence(), row.deposit(),
+                            parseLabelIds(row.labels()).isEmpty());
+                    return recoveryDescription(row.snapshot(), description);
+                });
+        return new RedemptionDtos.IssuePageResponse(rows.issues().stream().map(issue -> issueResponse(issue, batch)).toList(),
+                page, pageSize, rows.total());
+    }
+
     @Transactional(readOnly = true)
     public List<RedemptionDtos.BatchSummaryResponse> batchSummaries() {
         return batchOverviews().stream().map(detail -> {
-            Map<IssueSummaryKey, List<RedemptionDtos.CodeIssueResponse>> groups = new LinkedHashMap<>();
-            for (var issue : detail.issues()) {
-                var key = new IssueSummaryKey(issue.state(), issue.workflowStatus(), issue.remoteError(),
-                        issue.creationNeedsReconciliation(), issue.creationAwaitingRemoteReview(),
-                        issue.remoteConfigurationId() != null, issue.remoteReferenceId() != null,
-                        issue.remoteLabelIds() == null ? List.of() : List.copyOf(issue.remoteLabelIds()), issue.recovery());
-                groups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(issue);
-            }
-            var summaries = groups.entrySet().stream().map(entry -> {
-                var key = entry.getKey();
-                var issues = entry.getValue();
-                // Publication checks need configuration IDs, but never issue IDs or code values.
-                var ids = "PUBLISHED".equals(detail.batch().status()) && !"CODE_IMPORTED".equals(key.workflowStatus())
-                        ? issues.stream().map(RedemptionDtos.CodeIssueResponse::remoteConfigurationId)
-                                .filter(Objects::nonNull).distinct().toList() : List.<String>of();
-                return new RedemptionDtos.IssueSummaryResponse(key.state(), key.workflowStatus(), key.error(),
-                        key.reconciliation(), key.awaitingReview(), key.hasConfiguration(), key.hasReference(),
-                        key.labels(), issues.size(), issues.stream().map(RedemptionDtos.CodeIssueResponse::claimDate)
-                                .filter(Objects::nonNull).min(LocalDate::compareTo).orElse(null), ids, key.recovery());
-            }).toList();
-            return new RedemptionDtos.BatchSummaryResponse(detail.batch(), summaries);
+            Map<IssueSummaryKey, IssueTotals> groups = new LinkedHashMap<>();
+            for (var issue : detail.issues()) addSummary(groups, issue, detail.batch().status());
+            return new RedemptionDtos.BatchSummaryResponse(detail.batch(), groups.values().stream().map(IssueTotals::response).toList());
         }).toList();
+    }
+
+    private static void addSummary(Map<IssueSummaryKey, IssueTotals> groups, RedemptionDtos.CodeIssueResponse issue, String status) {
+        var key = new IssueSummaryKey(issue.state(), issue.workflowStatus(), issue.remoteError(),
+                issue.creationNeedsReconciliation(), issue.creationAwaitingRemoteReview(),
+                issue.remoteConfigurationId() != null, issue.remoteReferenceId() != null,
+                issue.remoteLabelIds() == null ? List.of() : List.copyOf(issue.remoteLabelIds()), issue.recovery());
+        groups.computeIfAbsent(key, IssueTotals::new).add(1, issue.claimDate(), issue.remoteConfigurationId(), status);
+    }
+
+    private static final class IssueTotals {
+        private final IssueSummaryKey key;
+        private final Set<String> ids = new LinkedHashSet<>();
+        private int count;
+        private LocalDate first;
+
+        IssueTotals(IssueSummaryKey key) { this.key = key; }
+
+        void add(int n, LocalDate date, String configurationId, String batchStatus) {
+            count += n;
+            if (date != null && (first == null || date.isBefore(first))) first = date;
+            if ("PUBLISHED".equals(batchStatus) && !"CODE_IMPORTED".equals(key.workflowStatus()) && configurationId != null)
+                ids.add(configurationId);
+        }
+
+        RedemptionDtos.IssueSummaryResponse response() {
+            return new RedemptionDtos.IssueSummaryResponse(key.state(), key.workflowStatus(), key.error(),
+                    key.reconciliation(), key.awaitingReview(), key.hasConfiguration(), key.hasReference(),
+                    key.labels(), count, first, List.copyOf(ids), key.recovery());
+        }
+    }
+
+    private static String displayWorkflow(RedemptionCodeBatch batch, String workflow, String configuration, String reference,
+                                          String receipt, boolean uncertain) {
+        return batch != null && batch.isCreationStopped() && Set.of("FAILED", "PENDING_CREATION").contains(workflow)
+                && configuration == null && reference == null && receipt == null && !uncertain ? "STOPPED" : workflow;
     }
 
     private record IssueSummaryKey(String state, String workflowStatus, String error,
@@ -326,6 +409,7 @@ public class RedemptionService {
         var naming = redemptionType.usesSpecialCode()
                 ? RedemptionCodeNaming.effective(request.specialCodeNaming()) : RedemptionCodeNaming.ORIGINAL;
         var members = batchRepository.findByTaskIdOrderByIdAsc(taskId);
+        members.forEach(RedemptionCodeBatch::requireCreationAllowed);
         if (members.stream().anyMatch(m -> (m.getRedemptionType() == RedemptionCodeType.MINI_GAME) != (gameCodes != null)))
             throw ApiException.conflict("MINI_GAME_GROUP", "小游戏不能和其他业务模板共用任务");
         if (members.stream()
@@ -406,6 +490,7 @@ public class RedemptionService {
         RedemptionCodeIssue issue = requireIssue(issueId);
         RedemptionDeletionService.requireAvailable(issue);
         RedemptionCodeBatch batch = requireManualBatch(issue);
+        batch.requireCreationAllowed();
         if (issue.getReusedFromIssue() != null || issueRepository.existsByReusedFromIssueId(issueId))
             throw ApiException.conflict("SHARED_CONFIGURATION_LOCKED", "该配置存在复用关联，不能修改配置身份");
         verifyVersion(issue.getRowVersion(), request.rowVersion(), "CODE_TASK_VERSION_CONFLICT", "兑换码任务已被其他人修改，请刷新后重试");
@@ -595,17 +680,28 @@ public class RedemptionService {
         String description = !includeDetails || descriptionBatch == null ? null
                 : RedemptionRemoteDescription.forIssue(descriptionBatch, owner, parseLabelIds(owner.getRemoteLabelIdsJson()));
         if (includeDetails && owner.getCurrentRecovery() != null) {
-            try { description = objectMapper.readTree(owner.getCurrentRecovery().getSnapshotJson()).path("description").asText(description); }
-            catch (java.io.IOException exception) { throw ApiException.conflict("RECOVERY_SNAPSHOT_INVALID", "配置代次快照无效，请核对恢复记录"); }
+            description = recoveryDescription(owner.getCurrentRecovery().getSnapshotJson(), description);
         }
+        String workflow = issue.getEffectiveWorkflowStatus();
+        // New inventory always has a scalar first code. Legacy imports may have collection rows only.
+        boolean inventory = owner.getRedemptionCode() != null || "GENERATED".equals(owner.getState())
+                || "CODE_IMPORTED".equals(owner.getWorkflowStatus());
+        workflow = displayWorkflow(batch, workflow, owner.getRemoteConfigurationId(), owner.getRemoteReferenceId(),
+                owner.getRemoteCreateReceiptId(), RemoteConfigurationIds.needsReconciliation(issue));
         return new RedemptionDtos.CodeIssueResponse(issue.getId(), issue.getCampaignId(), issue.getCampaignTierId(), issue.getTierName(),
                 issue.getMinDepositAmount(), issue.getBonusAmount(), issue.getClaimDate(), issue.getDepositWindowStart(),
-                issue.getDepositWindowEnd(), includeDetails && !rewardPending && !owner.getCodes().isEmpty() ? String.join("\n", owner.getCodes()) : null,
-                rewardPending ? "PENDING" : owner.getState(), owner.getRemoteReferenceId(),
+                issue.getDepositWindowEnd(), includeDetails && !rewardPending && inventory && !owner.getCodes().isEmpty() ? String.join("\n", owner.getCodes()) : null,
+                "STOPPED".equals(workflow) ? "STOPPED" : rewardPending ? "PENDING" : owner.getState(), owner.getRemoteReferenceId(),
                 error, includeDetails ? owner.getGeneratedAt() : null, issue.getRowVersion(), issue.getBonusMaxAmount(), issue.getBatchId(),
-                issue.getEffectiveWorkflowStatus(), owner.getRemoteConfigurationId(), includeDetails ? owner.getRemoteGroupKey() : null, labels, description, description,
+                workflow, owner.getRemoteConfigurationId(), includeDetails ? owner.getRemoteGroupKey() : null, labels, description, description,
                 issue.getReusedFromIssue() == null ? null : owner.getId(),
                 issue.getReusedFromIssue() == null ? null : owner.getBatchId(), RedemptionRecoveryService.summary(issue));
+    }
+
+    private String recoveryDescription(String snapshot, String fallback) {
+        if (snapshot == null) return fallback;
+        try { return objectMapper.readTree(snapshot).path("description").asText(fallback); }
+        catch (java.io.IOException exception) { throw ApiException.conflict("RECOVERY_SNAPSHOT_INVALID", "配置代次快照无效，请核对恢复记录"); }
     }
 
     private Map<String, Object> auditCampaignSummary(RedemptionDtos.CampaignResponse response) {
@@ -637,7 +733,7 @@ public class RedemptionService {
 
     private RedemptionDtos.BatchDetailResponse batchDetail(RedemptionCodeBatch batch) {
         var rows = issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.getId());
-        return new RedemptionDtos.BatchDetailResponse(batchResponse(batch),
+        return new RedemptionDtos.BatchDetailResponse(batchResponse(batch, rows),
                 rows.stream().map(issue -> issueResponse(issue, batch)).toList(), directDownloads.allImportedDirectly(batch.getId(), rows));
     }
 
@@ -666,8 +762,12 @@ public class RedemptionService {
     }
 
     private RedemptionDtos.BatchResponse batchResponse(RedemptionCodeBatch batch) {
+        return batchResponse(batch, issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.getId()));
+    }
+
+    private RedemptionDtos.BatchResponse batchResponse(RedemptionCodeBatch batch, List<RedemptionCodeIssue> rows) {
         Map<String, Integer> counts = new HashMap<>();
-        for (var issue : issueRepository.findByBatchIdOrderByClaimDateAscCampaignTierIdAsc(batch.getId())) {
+        for (var issue : rows) {
             if (!RemoteConfigurationIds.needsReconciliation(issue)) counts.merge(issue.getEffectiveWorkflowStatus(), 1, Integer::sum);
         }
         RedemptionCodeTask task = batch.getTaskId() == null ? null : taskRepository.findById(batch.getTaskId()).orElse(null);
@@ -692,7 +792,7 @@ public class RedemptionService {
         String marketName = connection == null ? null : connection.marketName();
         return new RedemptionDtos.BatchResponse(batch.getId(), batch.getCampaignId(), batch.getClaimDateFrom(), batch.getClaimDateTo(),
                 batch.getValidFromDayOffset(), batch.getValidToDayOffset(),
-                batch.getLookbackDays(), batch.getRedemptionType(), batch.getExpectedCodeCount(), rewardPending ? "CREATING" : batch.getStatus(),
+                batch.getLookbackDays(), batch.getRedemptionType(), batch.getExpectedCodeCount(), batch.isCreationStopped() ? "STOPPED" : rewardPending ? "CREATING" : batch.getStatus(),
                 pending, created, published, imported,
                 batch.getPublishedAt(), batch.getRowVersion(), batch.getCreatedAt(), batch.getRemoteConnectionId(), connectionName, marketCode, marketName,
                 batch.getExportGroupKey(),

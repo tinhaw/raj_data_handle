@@ -9,11 +9,14 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /** A single daily draw is shared by the four markets. The draw is never repeated on retry. */
 final class MiniGameCodes {
     private static final DateTimeFormatter MONTH_DAY = DateTimeFormatter.ofPattern("MMdd", Locale.ROOT);
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final String MARKER = "rajg";
+    private static final Pattern SUFFIX = Pattern.compile("[1-9][0-9]{3}");
 
     record Draft(@NotNull LocalDate from, @NotNull LocalDate to, @Min(1) @Max(5000) int dailyCount,
                  @NotNull @Size(min=4, max=4) Set<@NotNull @Positive Long> marketIds, boolean checkRemote) {}
@@ -24,15 +27,21 @@ final class MiniGameCodes {
 
     static String monthDay(LocalDate date) { return date.format(MONTH_DAY); }
 
-    static void validateCode(LocalDate day, String code) {
-        if (code == null || !code.startsWith(monthDay(day) + "raj") || code.length() != 11
-                || !code.substring(7).matches("[1-9][0-9]{3}"))
-            throw ApiException.badRequest("MINI_GAME_CODE", "小游戏码串必须为兑换日 MMdd + raj + 四位数字，数字首位不能为 0");
+    private static boolean matches(String code, String prefix) {
+        return code != null && code.startsWith(prefix)
+                && SUFFIX.matcher(code).region(prefix.length(), code.length()).matches();
+    }
+
+    // Only persisted tasks can carry the original "raj" marker. Never rename them on retry.
+    static void validateSavedCode(LocalDate day, String code) {
+        String date = monthDay(day);
+        if (!matches(code, date + MARKER) && !matches(code, date + "raj"))
+            throw ApiException.badRequest("MINI_GAME_CODE", "已保存的小游戏码串格式或兑换日期不正确");
     }
 
     static List<String> draw(LocalDate day, int count, Set<String> used, Set<String> pending) {
         if (count < 1 || count > 5000) throw ApiException.badRequest("MINI_GAME_COUNT", "每天数量须为 1–5000");
-        String prefix = monthDay(day) + "raj";
+        String prefix = monthDay(day) + MARKER;
         List<String> fresh = new ArrayList<>(9000);
         List<String> previous = new ArrayList<>();
         for (int i = 1000; i <= 9999; i++) {
@@ -87,7 +96,11 @@ final class MiniGameCodes {
             var codes = request.codes().get(day);
             if (codes == null || codes.size() != request.dailyCount() || new HashSet<>(codes).size() != codes.size())
                 throw ApiException.badRequest("MINI_GAME_COUNT", "小游戏码串数量不符或同日重复");
-            for (String code : codes) validateCode(day, code);
+            String prefix = monthDay(day) + MARKER;
+            for (String code : codes) {
+                if (!matches(code, prefix))
+                    throw ApiException.badRequest("MINI_GAME_CODE", "新小游戏码串须为兑换日 MMdd + rajg + 四位数字（1000–9999），请重新生成");
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.rajads.erp.redemption;
 
+import com.rajads.erp.shared.ApiException;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -30,7 +31,7 @@ public class RedemptionCodeBatch {
 
     String specialCode(RedemptionCodeIssue issue) {
         if (redemptionType == RedemptionCodeType.MINI_GAME) {
-            MiniGameCodes.validateCode(issue.getClaimDate(), issue.getGameCode());
+            MiniGameCodes.validateSavedCode(issue.getClaimDate(), issue.getGameCode());
             return issue.getGameCode();
         }
         return specialCode(issue.getClaimDate(), issue.getMinDepositAmount());
@@ -44,6 +45,21 @@ public class RedemptionCodeBatch {
     @Column(nullable = false, length = 30) private String status = "CREATING";
     @Column(name = "remote_connection_id") private Long remoteConnectionId;
     @Column(name = "task_id", nullable = false) private Long taskId;
+    // A task-wide stop is journaled independently of each configuration's historical state.
+    @org.hibernate.annotations.Formula("""
+            exists (select 1 from erp_compat_audit_logs stop_event
+                    where stop_event.entity_type = 'REDEMPTION_CODE_TASK'
+                    and stop_event.action = 'REDEMPTION_CREATION_STOPPED'
+                    and stop_event.entity_id = cast(task_id as varchar(40)))
+            """)
+    @Setter(lombok.AccessLevel.NONE)
+    private boolean creationStopped;
+
+    void requireCreationAllowed() {
+        if (creationStopped) throw ApiException.conflict(
+                "REDEMPTION_CREATION_STOPPED", "任务已终止，不能继续创建、重试或重建配置。");
+    }
+
     /** Shanghai business day used for the child-task sequence. */
     @Column(name = "subtask_date", nullable = false) private LocalDate subtaskDate;
     /** One-based sequence of a child task created within {@link #subtaskDate}. */

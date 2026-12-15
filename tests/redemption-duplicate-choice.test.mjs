@@ -11,6 +11,7 @@ function section(start, end) { return source.slice(source.indexOf(start), source
 function fixture() {
   const calls = [], messages = []
   const context = vm.createContext({ Error, String, Map, Object, Promise, JSON,
+    isMiniGame: () => context.form.value.redemptionType === 'MINI_GAME',
     duplicateReviewResolve: undefined, duplicateReviewAcknowledged: { value: false }, duplicateCreationReview: { value: undefined },
     usesSpecialCode: { value: true }, checkRemoteDuplicates: { value: false },
     checkingDuplicates: { value: false }, duplicateCheckProgress: { value: '' },

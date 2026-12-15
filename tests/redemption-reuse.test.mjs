@@ -24,7 +24,7 @@ test('batch reconciliation calls only read-verify-link and leaves unverified ide
     { id: 3, workflowStatus: 'CODE_IMPORTED', reusedFromIssueId: 8, remoteConfigurationId: '44', rowVersion: 1 },
   ] }
   const context = load(section('const reusingConfigurations = ref(false)', 'async function retryRemoteCreation('), {
-    Error, ref: value => ({ value }), canGenerate: { value: true }, codeGroups: { value: [] },
+    Error, stopped: row => row.detail.batch.status === 'STOPPED', ref: value => ({ value }), canGenerate: { value: true }, codeGroups: { value: [] },
     selectedGroup: { value: { campaign: {}, detail } }, isProcessing: () => false,
     needsCreationReconciliation: issue => issue.creationNeedsReconciliation === true,
     confirmCreationRewards: async detail => detail, replaceCodeGroup: () => {}, loadCodeGroups: async () => {},
@@ -47,7 +47,7 @@ test('shared published configurations remain downloadable without inventing a ba
   const calls = []
   const detail = { batch: { id: 9, status: 'PUBLISHED', remotePublishTaskId: null },
     issues: [{ id: 1, workflowStatus: 'PUBLISHED' }, { id: 2, workflowStatus: 'CODE_IMPORTED' }] }
-  const context = load(section('function canDownloadScheduledCodes(', 'const externalTarget')
+  const context = load(section('function canDownloadScheduledCodes(', 'function needsExternalCheck(')
       + section('async function downloadPublishedCodes(', 'async function cancelScheduledPublish('), {
     publicationCheck: () => undefined, markProcessing: () => {}, replaceCodeGroup: () => {}, loadCodeGroups: async () => {},
     ElMessage: { success: () => {}, warning: () => {}, error: () => {} },
